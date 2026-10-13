@@ -84,7 +84,10 @@ void DesktopHost::Resize() {
     if (oldDpi) SetThreadDpiAwarenessContext(oldDpi);
 }
 void DesktopHost::Show(bool visible) {
-    if (IsWindow(window_)) ShowWindow(window_, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+    if (IsWindow(window_)) {
+        ShowWindow(window_, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+        if (visible && !IsWindowVisible(window_)) ShowWindow(window_, SW_SHOWNOACTIVATE);
+    }
 }
 void DesktopHost::Destroy() {
     if (IsWindow(window_)) DestroyWindow(window_);

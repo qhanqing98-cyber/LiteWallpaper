@@ -1,6 +1,7 @@
 #include "desktop.h"
 #include "player.h"
 #include "policy.h"
+#include "settings.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -14,7 +15,6 @@
 
 namespace fs = std::filesystem;
 namespace {
-constexpr UINT ID_CHOOSE = 100, ID_PAUSE = 101, ID_EXIT = 102;
 constexpr UINT_PTR TIMER_STATE = 1, TIMER_HEALTH = 2, TIMER_TEST = 3, TIMER_LOAD = 4;
 std::atomic<HWND> eventReceiver{};
 std::atomic<bool> eventPending{};
@@ -37,7 +37,7 @@ void CALLBACK WindowEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object, LO
         PostMessageW(target, WM_STATE_CHANGED, 0, 0);
 }
 struct Options {
-    bool preview{}, noSettings{}, startPaused{}, smoke{};
+    bool preview{}, noSettings{}, startPaused{}, smoke{}, showUi{};
     unsigned duration{};
     std::wstring video;
 };
@@ -52,6 +52,7 @@ Options ParseOptions() {
         if (arg == L"--preview") o.preview = true;
         else if (arg == L"--no-settings") o.noSettings = true;
         else if (arg == L"--start-paused") o.startPaused = true;
+        else if (arg == L"--show-ui") o.showUi = true;
         else if (arg == L"--smoke-test") { o.smoke = true; o.noSettings = true; o.duration = 14; }
         else if (arg == L"--video" && i + 1 < count) o.video = args[++i];
         else if (arg == L"--duration" && i + 1 < count) {
@@ -84,15 +85,21 @@ private:
     void Report(const std::wstring& message);
     void Log(const std::wstring& message);
     void SavePath();
+    void SavePreferences();
+    void ShowSettings();
+    void Command(UINT id);
     void TestTick();
     void Shutdown();
     Options options_;
     HINSTANCE instance_{};
     HWND controller_{};
+    SettingsView settings_;
     DesktopHost desktop_;
     Player player_;
     PlaybackState state_;
     bool active_{}, shuttingDown_{}, choosing_{}, trayAdded_{}, mediaStarted_{};
+    bool pauseCovered_{true};
+    std::wstring lastError_;
     HPOWERNOTIFY power_{};
     std::vector<HWINEVENTHOOK> hooks_;
     UINT taskbarCreated_{};
@@ -116,6 +123,7 @@ void App::Log(const std::wstring& message) {
     out << stamp << Utf8(message) << '\n';
 }
 void App::Report(const std::wstring& message) {
+    lastError_ = message;
     Log(L"ERROR " + message);
     if (options_.duration || options_.smoke) {
         exitCode_ = 1;
@@ -130,8 +138,10 @@ void App::Report(const std::wstring& message) {
     wcscpy_s(icon.szInfoTitle, L"轻量动态壁纸");
     wcsncpy_s(icon.szInfo, message.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &icon);
+    settings_.Update({video_, lastError_, state_, active_, pauseCovered_});
 }
 void App::Tray(bool add) {
+    settings_.Update({video_, lastError_, state_, active_, pauseCovered_});
     NOTIFYICONDATAW icon{sizeof(icon)};
     icon.hWnd = controller_;
     icon.uID = 1;
@@ -148,6 +158,8 @@ void App::Tray(bool add) {
 }
 void App::Menu() {
     HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, ID_SHOW_SETTINGS, L"打开设置");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_CHOOSE, L"选择视频…");
     AppendMenuW(menu, MF_STRING | (video_.empty() ? MF_GRAYED : 0), ID_PAUSE,
                 state_.manualPause ? L"继续播放" : L"暂停播放");
@@ -160,9 +172,34 @@ void App::Menu() {
                                       point.x, point.y, 0, controller_, nullptr);
     DestroyMenu(menu);
     PostMessageW(controller_, WM_NULL, 0, 0);
-    if (choice == ID_CHOOSE) ChooseVideo();
-    else if (choice == ID_PAUSE) { state_.manualPause = !state_.manualPause; UpdatePlaybackState(); }
-    else if (choice == ID_EXIT) PostMessageW(controller_, WM_CLOSE, 0, 0);
+    Command(choice);
+}
+void App::ShowSettings() {
+    settings_.Update({video_, lastError_, state_, active_, pauseCovered_});
+    ShowWindow(controller_, IsIconic(controller_) ? SW_RESTORE : SW_SHOW);
+    // 首次 ShowWindow 可能采用启动器传入的 SW_HIDE；显式打开设置时必须确保可见。
+    if (!IsWindowVisible(controller_)) ShowWindow(controller_, SW_SHOW);
+    SetForegroundWindow(controller_);
+    settings_.FocusPrimary();
+}
+void App::Command(UINT id) {
+    if (id == ID_SHOW_SETTINGS) ShowSettings();
+    else if (id == ID_CHOOSE) ChooseVideo();
+    else if (id == ID_PAUSE && state_.loaded && !state_.failed) {
+        state_.manualPause = !state_.manualPause;
+        UpdatePlaybackState();
+    } else if (id == ID_RELOAD && !video_.empty()) {
+        const auto path = video_;
+        LoadVideo(path);
+    } else if (id == ID_PAUSE_COVERED) {
+        pauseCovered_ = SendDlgItemMessageW(controller_, ID_PAUSE_COVERED, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        UpdatePlaybackState();
+        SavePreferences();
+    } else if (id == ID_HIDE_SETTINGS) ShowWindow(controller_, SW_HIDE);
+    else if (id == ID_EXIT) {
+        Shutdown();
+        DestroyWindow(controller_);
+    }
 }
 void App::ChooseVideo() {
     if (choosing_) return;
@@ -205,6 +242,12 @@ void App::SavePath() {
     if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         Report(L"视频已加载，但无法更新设置文件。");
 }
+void App::SavePreferences() {
+    if (options_.noSettings) return;
+    const auto file = directory_ / L"settings.ini";
+    if (!WritePrivateProfileStringW(L"Playback", L"PauseWhenCovered", pauseCovered_ ? L"1" : L"0", file.c_str()))
+        Report(L"开关已生效，但无法保存设置。请检查设置目录的写入权限。");
+}
 void App::LoadVideo(const std::wstring& path) {
     KillTimer(controller_, TIMER_LOAD);
     ++generation_; // 旧视频的异步通知到达时会被忽略。
@@ -212,6 +255,7 @@ void App::LoadVideo(const std::wstring& path) {
     active_ = false;
     desktop_.Show(false);
     state_.loaded = state_.failed = false;
+    lastError_.clear();
     video_ = path;
     recoveryAttempts_ = 0;
     try {
@@ -233,7 +277,7 @@ void App::LoadVideo(const std::wstring& path) {
 void App::UpdatePlaybackState() {
     state_.attached = desktop_.Healthy();
     state_.covered = !options_.preview && PrimaryCovered(desktop_.Window(), controller_);
-    const bool wanted = ShouldPlay(state_);
+    const bool wanted = ShouldPlay(state_, pauseCovered_);
     if (wanted != active_) {
         try {
             player_.SetPlaying(wanted);
@@ -285,6 +329,7 @@ void App::TestTick() {
     }
 }
 void App::Start() {
+    if (!options_.duration || options_.showUi) ShowSettings();
     if (options_.duration) {
         testStart_ = std::chrono::steady_clock::now();
         SetTimer(controller_, TIMER_TEST, 1000, nullptr);
@@ -300,7 +345,7 @@ void App::Start() {
             if (!path.empty()) LoadVideo(path);
         }
     }
-    if (video_.empty() && !options_.duration) ChooseVideo();
+    Tray(false);
 }
 LRESULT CALLBACK App::WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto self = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -322,10 +367,16 @@ LRESULT CALLBACK App::WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     if (taskbarCreated_ && msg == taskbarCreated_) { Tray(true); RecoverDesktop(true); return 0; }
+    LRESULT viewResult{};
+    if (settings_.HandleMessage(msg, wp, lp, viewResult)) return viewResult;
     switch (msg) {
+    case WM_CREATE: settings_.Create(controller_); return 0;
+    case WM_SHOW_SETTINGS: ShowSettings(); return 0;
+    case WM_COMMAND: Command(LOWORD(wp)); return 0;
     case WM_START: Start(); return 0;
     case WM_TRAY:
-        if (LOWORD(lp) == WM_CONTEXTMENU || LOWORD(lp) == NIN_SELECT || LOWORD(lp) == NIN_KEYSELECT) Menu();
+        if (LOWORD(lp) == WM_CONTEXTMENU) Menu();
+        else if (LOWORD(lp) == NIN_SELECT || LOWORD(lp) == NIN_KEYSELECT) ShowSettings();
         return 0;
     case WM_MEDIA:
         if (static_cast<unsigned>(lp) != generation_ || shuttingDown_ || state_.failed) return 0;
@@ -411,6 +462,10 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp) { Shutdown(); PostQuitMessage(exitCode_); }
         return 0;
     case WM_CLOSE:
+        if (!options_.duration && !shuttingDown_) {
+            ShowWindow(controller_, SW_HIDE);
+            return 0;
+        }
         Shutdown();
         DestroyWindow(controller_);
         return 0;
@@ -426,6 +481,9 @@ int App::Run(HINSTANCE instance) {
     directory_ = fs::path(local) / L"LiteWallpaper";
     CoTaskMemFree(local);
     fs::create_directories(directory_);
+    if (!options_.noSettings)
+        pauseCovered_ = GetPrivateProfileIntW(L"Playback", L"PauseWhenCovered", 1,
+            (directory_ / L"settings.ini").c_str()) != 0;
     Log(L"START preview=" + std::to_wstring(options_.preview));
     Check(MFStartup(MF_VERSION), "Start Media Foundation");
     mediaStarted_ = true;
@@ -434,8 +492,12 @@ int App::Run(HINSTANCE instance) {
     wc.hInstance = instance;
     wc.lpszClassName = L"LiteWallpaper.Controller";
     RegisterClassW(&wc);
-    if (!CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"轻量动态壁纸", WS_OVERLAPPED,
-                         0, 0, 0, 0, nullptr, nullptr, instance, this))
+    const UINT dpi = GetDpiForSystem();
+    RECT bounds{0, 0, MulDiv(660, dpi, 96), MulDiv(650, dpi, 96)};
+    AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+    if (!CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"轻量动态壁纸", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                         CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top,
+                         nullptr, nullptr, instance, this))
         throw HrError(HRESULT_FROM_WIN32(GetLastError()), "Create controller window");
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     Tray(true);
@@ -457,6 +519,7 @@ int App::Run(HINSTANCE instance) {
     MSG msg{};
     int result;
     while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+        if (IsWindowVisible(controller_) && IsDialogMessageW(controller_, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -489,7 +552,16 @@ void App::Shutdown() {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     HANDLE singleton = CreateMutexW(nullptr, FALSE, L"Local\\LiteWallpaper.v1");
     if (!singleton) return 1;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(singleton); return 0; }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND window = FindWindowW(L"LiteWallpaper.Controller", nullptr)) {
+            DWORD process{};
+            GetWindowThreadProcessId(window, &process);
+            AllowSetForegroundWindow(process);
+            PostMessageW(window, WM_SHOW_SETTINGS, 0, 0);
+        }
+        CloseHandle(singleton);
+        return 0;
+    }
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     int code = 1;
     try {

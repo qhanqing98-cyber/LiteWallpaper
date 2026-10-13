@@ -4,9 +4,9 @@
 struct PlaybackState {
     bool loaded{}, attached{}, manualPause{}, locked{}, displayOff{}, suspended{}, covered{}, failed{};
 };
-constexpr bool ShouldPlay(const PlaybackState& s) noexcept {
+constexpr bool ShouldPlay(const PlaybackState& s, bool pauseCovered = true) noexcept {
     return s.loaded && s.attached && !s.manualPause && !s.locked &&
-           !s.displayOff && !s.suspended && !s.covered && !s.failed;
+           !s.displayOff && !s.suspended && !(s.covered && pauseCovered) && !s.failed;
 }
 struct Crop { float left{}, top{}, right{1}, bottom{1}; };
 inline Crop CenterCrop(double videoAspect, double screenAspect) noexcept {
