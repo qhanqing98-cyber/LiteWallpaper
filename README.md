@@ -31,6 +31,8 @@
 | 额外依赖 | 系统自带 WebView2 Runtime（Win10/11 一般已安装；scene / web 壁纸需要） |
 | 依赖 | 无。仅使用系统自带组件（D3D11 / MF / DXVA） |
 
+调代码前建议先看 [踩坑记录](docs/PITFALLS.md)：WebView2 遮挡降频、`project.json` 顶层字段、`0x052C` 泄漏 WorkerW 等。
+
 ## 构建
 
 需要 Visual Studio 2022（含 C++ 桌面开发组件和内置 CMake）：
