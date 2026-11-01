@@ -4,6 +4,7 @@
 #include <wrl/event.h>
 #include <wrl/implements.h>
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <shlobj.h>
 #include <string>
@@ -77,7 +78,9 @@ std::wstring UserDataFolder() {
 }
 
 constexpr UINT_PTR kWatchdogTimer = 1;
+constexpr UINT_PTR kPointerTimer = 2;
 void FireWatchdog(HWND surface); // 定义在 Impl 之后
+void PollPointer(HWND surface);  // 定义在 Impl 之后
 
 LRESULT CALLBACK SurfaceProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
@@ -85,6 +88,10 @@ LRESULT CALLBACK SurfaceProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     if (message == WM_ERASEBKGND) return 1;
     if (message == WM_TIMER && wp == kWatchdogTimer) {
         FireWatchdog(hwnd);
+        return 0;
+    }
+    if (message == WM_TIMER && wp == kPointerTimer) {
+        PollPointer(hwnd);
         return 0;
     }
     return DefWindowProcW(hwnd, message, wp, lp);
@@ -100,6 +107,9 @@ struct WebWallpaper::Impl {
     MessageHandler onMessage;
     bool shown{};
     bool paused{};
+    bool pointerInside{};
+    double lastU{-1}, lastV{-1};
+    int lastButtons{-1};
 };
 
 namespace {
@@ -109,6 +119,58 @@ void FireWatchdog(HWND surface) {
     auto* impl = reinterpret_cast<WebWallpaper::Impl*>(GetWindowLongPtrW(surface, GWLP_USERDATA));
     if (!impl || impl->shown || !impl->onError) return;
     impl->onError(L"首帧超时（30 秒）：这个场景可能不被支持，或资源太大");
+}
+
+// 指针是否真的落在桌面上（而不是某个窗口/图标之上）。
+bool CursorOverDesktop(const POINT& point) {
+    const HWND under = WindowFromPoint(point);
+    if (!under) return false;
+    wchar_t name[64]{};
+    if (!GetClassNameW(under, name, 64)) return false;
+    return wcscmp(name, L"Progman") == 0 || wcscmp(name, L"WorkerW") == 0 ||
+           wcscmp(name, L"SysListView32") == 0 || wcscmp(name, L"SHELLDLL_DefView") == 0;
+}
+
+// 壁纸层在图标下面，收不到鼠标，所以像 WE 那样自己轮询光标再推进去。
+void PollPointer(HWND surface) {
+    auto* impl = reinterpret_cast<WebWallpaper::Impl*>(GetWindowLongPtrW(surface, GWLP_USERDATA));
+    if (!impl || !impl->webview || !impl->shown || impl->paused) return;
+
+    POINT cursor{};
+    if (!GetCursorPos(&cursor)) return;
+    RECT rect{};
+    if (!GetWindowRect(surface, &rect)) return;
+    const double width = rect.right - rect.left;
+    const double height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0) return;
+
+    const bool inside = cursor.x >= rect.left && cursor.x < rect.right && cursor.y >= rect.top &&
+                        cursor.y < rect.bottom;
+    if (!inside) {
+        if (impl->pointerInside) {
+            impl->pointerInside = false;
+            impl->webview->PostWebMessageAsJson(L"{\"cmd\":\"leave\"}");
+        }
+        return;
+    }
+
+    const double u = std::clamp((cursor.x - rect.left) / width, 0.0, 1.0);
+    const double v = std::clamp((cursor.y - rect.top) / height, 0.0, 1.0);
+    // 只有真的点在桌面上才把左键传下去；点在图标或别的窗口上不算点壁纸。
+    const int buttons = (CursorOverDesktop(cursor) && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ? 1 : 0;
+
+    if (impl->pointerInside && buttons == impl->lastButtons && std::abs(u - impl->lastU) < 0.0015 &&
+        std::abs(v - impl->lastV) < 0.0015) {
+        return;
+    }
+    impl->pointerInside = true;
+    impl->lastU = u;
+    impl->lastV = v;
+    impl->lastButtons = buttons;
+
+    wchar_t json[160]{};
+    swprintf_s(json, L"{\"cmd\":\"pointer\",\"u\":%.4f,\"v\":%.4f,\"buttons\":%d}", u, v, buttons);
+    impl->webview->PostWebMessageAsJson(json);
 }
 } // namespace
 
@@ -168,6 +230,7 @@ void WebWallpaper::Stop() {
     impl_->webview.Reset();
     if (impl_->surface && IsWindow(impl_->surface)) {
         KillTimer(impl_->surface, kWatchdogTimer);
+        KillTimer(impl_->surface, kPointerTimer);
         SetWindowLongPtrW(impl_->surface, GWLP_USERDATA, 0);
         DestroyWindow(impl_->surface);
     }
@@ -270,6 +333,7 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
                                                 impl_->shown = true;
                                                 KillTimer(impl_->surface, kWatchdogTimer);
                                                 ShowWindow(impl_->surface, SW_SHOWNOACTIVATE);
+                                                SetTimer(impl_->surface, kPointerTimer, 33, nullptr);
                                             } else if (message.find(L"\"error\"") != std::wstring::npos) {
                                                 if (impl_->onError) impl_->onError(L"页面报告渲染错误");
                                             }

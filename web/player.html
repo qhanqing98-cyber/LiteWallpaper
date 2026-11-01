@@ -16,13 +16,25 @@
   let paused = false;
   let scene = null;
   let frames = 0;
+  let pointerCount = 0;
+  let pointerErr = '';
+  let lastPointer = null;
 
   // 宿主（C++）通过 postMessage 发暂停/继续：全屏、锁屏、手动暂停都会走到这里。
   try {
     chrome.webview.addEventListener('message', (event) => {
-      const cmd = event.data && event.data.cmd;
-      if (cmd === 'pause') paused = true;
-      else if (cmd === 'resume') paused = false;
+      const msg = event.data || {};
+      if (msg.cmd === 'pause') paused = true;
+      else if (msg.cmd === 'resume') paused = false;
+      else if (msg.cmd === 'pointer') {
+        pointerCount++;
+        lastPointer = { u: msg.u, v: msg.v, b: msg.buttons | 0 };
+        try {
+          if (scene && typeof scene.pushPointer === 'function') scene.pushPointer(msg.u, msg.v, msg.buttons | 0);
+        } catch (e) { pointerErr = String((e && e.message) || e); }
+      } else if (msg.cmd === 'leave') {
+        try { if (scene && typeof scene.pointerLeave === 'function') scene.pointerLeave(); } catch (e) { }
+      }
     });
   } catch (e) { }
 
@@ -43,7 +55,7 @@
     requestAnimationFrame(tick);
     post({ phase: 'ready', id });
 
-    setInterval(() => post({ phase: 'tick', id, frames, paused }), 5000);
+    setInterval(() => post({ phase: 'tick', id, frames, paused, ptr: pointerCount, err: pointerErr }), 5000);
     if (scene && typeof scene.setAudio === 'function') {
       try { scene.setAudio(null); } catch (e) { }   // 桌面壁纸不做音频可视化
     }
