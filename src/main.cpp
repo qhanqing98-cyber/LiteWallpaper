@@ -1,12 +1,19 @@
 #include "desktop.h"
+#include "library.h"
 #include "player.h"
 #include "policy.h"
 #include "settings.h"
+#include "webhost.h"
+#include "workshop.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wtsapi32.h>
 #include <powrprof.h>
+#include <commctrl.h>
+#include <algorithm>
+namespace Gdiplus { using std::min; using std::max; } // NOMINMAX 下 gdiplus 头需要 min/max
+#include <gdiplus.h>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -35,6 +42,60 @@ void CALLBACK WindowEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object, LO
     if (event >= EVENT_OBJECT_CREATE && object != OBJID_WINDOW) return;
     if (HWND target = eventReceiver.load(); target && !eventPending.exchange(true))
         PostMessageW(target, WM_STATE_CHANGED, 0, 0);
+}
+// 运行时绘制品牌图标：薄荷绿圆角方块 + 播放三角，省掉资源文件。
+HICON MakeBrandIcon(UINT size) {
+    if (!size) return nullptr;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = static_cast<LONG>(size);
+    info.bmiHeader.biHeight = -static_cast<LONG>(size); // 负高度 = 自上而下
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    HDC screen = GetDC(nullptr);
+    void* bits{};
+    HBITMAP color = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HDC memory = color ? CreateCompatibleDC(screen) : nullptr;
+    if (color && memory) {
+        HGDIOBJ previous = SelectObject(memory, color);
+        {
+            Gdiplus::Graphics g(memory);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.Clear(Gdiplus::Color(0, 0, 0, 0));
+            const Gdiplus::REAL s = static_cast<Gdiplus::REAL>(size);
+            const Gdiplus::REAL radius = s * 0.24f;
+            Gdiplus::GraphicsPath round;
+            round.AddArc(0.0f, 0.0f, radius, radius, 180.0f, 90.0f);
+            round.AddArc(s - radius, 0.0f, radius, radius, 270.0f, 90.0f);
+            round.AddArc(s - radius, s - radius, radius, radius, 0.0f, 90.0f);
+            round.AddArc(0.0f, s - radius, radius, radius, 90.0f, 90.0f);
+            round.CloseFigure();
+            const Gdiplus::SolidBrush accent(Gdiplus::Color(255, 22, 112, 83));
+            g.FillPath(&accent, &round);
+            const Gdiplus::PointF play[]{Gdiplus::PointF(s * 0.40f, s * 0.27f),
+                Gdiplus::PointF(s * 0.40f, s * 0.73f), Gdiplus::PointF(s * 0.74f, s * 0.5f)};
+            const Gdiplus::SolidBrush paper(Gdiplus::Color(255, 246, 247, 243));
+            g.FillPolygon(&paper, play, 3);
+        }
+        SelectObject(memory, previous);
+    }
+    if (memory) DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
+    HICON icon{};
+    if (color) {
+        const size_t maskBytes = (static_cast<size_t>(size) * size + 7) / 8;
+        std::vector<BYTE> zero(maskBytes, 0); // CreateBitmap 不传内容时结果未定义，显式给零
+        if (HBITMAP mask = CreateBitmap(static_cast<int>(size), static_cast<int>(size), 1, 1, zero.data())) {
+            ICONINFO description{};
+            description.fIcon = TRUE;
+            description.hbmMask = mask;
+            description.hbmColor = color;
+            icon = CreateIconIndirect(&description); // 复制位图内容，之后可安全删除
+            DeleteObject(mask);
+        }
+        DeleteObject(color);
+    }
+    return icon;
 }
 struct Options {
     bool preview{}, noSettings{}, startPaused{}, smoke{}, showUi{};
@@ -77,6 +138,10 @@ private:
     LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp);
     void Start();
     void ChooseVideo();
+    void ChooseFromWorkshop();
+    void OpenWithWebWallpaper(const WorkshopItem& item);
+    void OpenWithWallpaperEngine(const WorkshopItem& item);
+    void Notify(const std::wstring& message);
     void LoadVideo(const std::wstring& path);
     void UpdatePlaybackState();
     void RecoverDesktop(bool force);
@@ -95,6 +160,7 @@ private:
     HWND controller_{};
     SettingsView settings_;
     DesktopHost desktop_;
+    WebWallpaper web_;
     Player player_;
     PlaybackState state_;
     bool active_{}, shuttingDown_{}, choosing_{}, trayAdded_{}, mediaStarted_{};
@@ -106,6 +172,8 @@ private:
     unsigned generation_{}, ticks_{}, recoveryAttempts_{};
     uint64_t pauseFrames_{};
     int exitCode_{};
+    ULONG_PTR gdiplusToken_{};
+    HICON smallIcon_{}, bigIcon_{};
     std::wstring video_;
     fs::path directory_;
     std::chrono::steady_clock::time_point testStart_{};
@@ -147,7 +215,7 @@ void App::Tray(bool add) {
     icon.uID = 1;
     icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     icon.uCallbackMessage = WM_TRAY;
-    icon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    icon.hIcon = smallIcon_ ? smallIcon_ : LoadIconW(nullptr, IDI_APPLICATION);
     const wchar_t* status = state_.failed ? L"出现问题，请重新选择视频" :
         active_ ? L"正在播放" : state_.manualPause ? L"手动暂停" :
         video_.empty() ? L"请选择视频" : !state_.loaded ? L"正在加载" : L"自动暂停";
@@ -161,8 +229,11 @@ void App::Menu() {
     AppendMenuW(menu, MF_STRING, ID_SHOW_SETTINGS, L"打开设置");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_CHOOSE, L"选择视频…");
+    AppendMenuW(menu, MF_STRING, ID_CHOOSE_LIBRARY, L"从壁纸引擎库选择…");
     AppendMenuW(menu, MF_STRING | (video_.empty() ? MF_GRAYED : 0), ID_PAUSE,
                 state_.manualPause ? L"继续播放" : L"暂停播放");
+    AppendMenuW(menu, MF_STRING | (pauseCovered_ ? MF_CHECKED : 0), ID_PAUSE_COVERED,
+                L"全屏／最大化时自动暂停");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_EXIT, L"退出");
     POINT point{};
@@ -172,6 +243,13 @@ void App::Menu() {
                                       point.x, point.y, 0, controller_, nullptr);
     DestroyMenu(menu);
     PostMessageW(controller_, WM_NULL, 0, 0);
+    if (choice == ID_PAUSE_COVERED) {
+        // 菜单里没有复选框控件可读，直接取反；设置窗口随后由 Update 同步勾选状态。
+        pauseCovered_ = !pauseCovered_;
+        UpdatePlaybackState();
+        SavePreferences();
+        return;
+    }
     Command(choice);
 }
 void App::ShowSettings() {
@@ -185,6 +263,7 @@ void App::ShowSettings() {
 void App::Command(UINT id) {
     if (id == ID_SHOW_SETTINGS) ShowSettings();
     else if (id == ID_CHOOSE) ChooseVideo();
+    else if (id == ID_CHOOSE_LIBRARY) ChooseFromWorkshop();
     else if (id == ID_PAUSE && state_.loaded && !state_.failed) {
         state_.manualPause = !state_.manualPause;
         UpdatePlaybackState();
@@ -229,6 +308,98 @@ void App::ChooseVideo() {
     choosing_ = false;
     if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) Report(L"无法打开文件选择器。" + Describe(HrError(hr, "Choose video")));
 }
+void App::ChooseFromWorkshop() {
+    if (choosing_) return;
+    choosing_ = true;
+    try {
+        std::vector<WorkshopItem> items = LoadWorkshopVideos();
+        if (items.empty()) {
+            choosing_ = false;
+            Report(L"没有找到壁纸引擎的创意工坊壁纸。请确认 Steam 已安装，并且订阅过壁纸。");
+            return;
+        }
+        WorkshopItem picked;
+        const bool accepted = ShowWorkshopLibrary(controller_, items, picked);
+        choosing_ = false;
+        if (!accepted) return;
+
+        if (picked.kind == WorkshopKind::Video) {
+            Log(L"Workshop pick (video): " + picked.video);
+            LoadVideo(picked.video);
+        } else {
+            OpenWithWebWallpaper(picked);
+        }
+    } catch (const HrError& e) {
+        choosing_ = false;
+        Report(L"读取壁纸引擎库失败。" + Describe(e));
+    } catch (const std::exception&) {
+        choosing_ = false;
+        Report(L"读取壁纸引擎库失败。请检查 Steam 目录是否可访问。");
+    }
+}
+void App::OpenWithWebWallpaper(const WorkshopItem& item) {
+    const fs::path project(item.project);
+    const std::wstring id = project.parent_path().filename().wstring();
+    const std::wstring root = project.parent_path().parent_path().wstring();
+    auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(controller_, GWLP_HINSTANCE));
+
+    const bool started = web_.Play(
+        instance, root, id,
+        [this, item](const std::wstring& error) {
+            Report(L"内置 WebGL 渲染失败：" + error + L"，已回退到 Wallpaper Engine。");
+            OpenWithWallpaperEngine(item);
+        },
+        [this](const std::wstring& message) { Log(L"WEB " + message); });
+    if (!started) {
+        OpenWithWallpaperEngine(item);
+        return;
+    }
+
+    // 让位：停掉自己的 D3D11 画面，避免两层壁纸叠在一起。
+    player_.Shutdown();
+    desktop_.Show(false);
+    desktop_.Destroy();
+    video_.clear();
+    state_ = PlaybackState{};
+    active_ = false;
+    Log(L"WebWallGL scene: " + item.project);
+    Notify(L"正在用内置 WebGL 引擎渲染：" + item.title);
+}
+void App::OpenWithWallpaperEngine(const WorkshopItem& item) {
+    const std::wstring engine = FindWallpaperEngine();
+    if (engine.empty()) {
+        Report(L"没找到 Wallpaper Engine（wallpaper64.exe）。scene / web 壁纸只能由它来渲染。");
+        return;
+    }
+    if (!SteamRunning()) {
+        Report(L"scene / web 壁纸要交给 Wallpaper Engine 渲染，请先把 Steam 启动到后台（不必打开界面），再试一次。");
+        return;
+    }
+    if (!LaunchWallpaperEngine(engine, item.project)) {
+        Report(L"调用 Wallpaper Engine 失败，请确认它本身能正常启动。");
+        return;
+    }
+    // 让位：停掉自己的渲染，避免两层壁纸叠在一起。
+    player_.Shutdown();
+    desktop_.Destroy();
+    video_.clear();
+    state_ = PlaybackState{};
+    active_ = false;
+    Log(L"Delegated to Wallpaper Engine: " + item.project);
+    Notify(L"已交给 Wallpaper Engine 渲染：" + item.title);
+}
+void App::Notify(const std::wstring& message) {
+    Log(L"INFO " + message);
+    NOTIFYICONDATAW icon{sizeof(icon)};
+    icon.hWnd = controller_;
+    icon.uID = 1;
+    icon.uFlags = NIF_INFO;
+    icon.dwInfoFlags = NIIF_INFO;
+    wcscpy_s(icon.szInfoTitle, L"轻量动态壁纸");
+    wcsncpy_s(icon.szInfo, message.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &icon);
+    Tray(false);
+}
 void App::SavePath() {
     if (options_.noSettings) return;
     const auto temp = directory_ / L"video.tmp";
@@ -249,6 +420,7 @@ void App::SavePreferences() {
         Report(L"开关已生效，但无法保存设置。请检查设置目录的写入权限。");
 }
 void App::LoadVideo(const std::wstring& path) {
+    web_.Stop();   // 换回视频时收掉 WebView2 壁纸
     KillTimer(controller_, TIMER_LOAD);
     ++generation_; // 旧视频的异步通知到达时会被忽略。
     player_.Shutdown();
@@ -454,8 +626,14 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         UpdatePlaybackState();
         return TRUE;
     case WM_DISPLAYCHANGE:
+        web_.Resize();
         if (options_.preview) desktop_.Resize();
         else RecoverDesktop(true);
+        return 0;
+    case WM_SETTINGCHANGE:
+        // 系统深浅色切换时（"ImmersiveColorSet"）同步整个设置窗口的主题。
+        if (lp && !lstrcmpW(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet"))
+            settings_.ApplyTheme(!SystemUsesLightTheme());
         return 0;
     case WM_QUERYENDSESSION: return TRUE;
     case WM_ENDSESSION:
@@ -487,18 +665,29 @@ int App::Run(HINSTANCE instance) {
     Log(L"START preview=" + std::to_wstring(options_.preview));
     Check(MFStartup(MF_VERSION), "Start Media Foundation");
     mediaStarted_ = true;
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_PROGRESS_CLASS}; // 进度条控件
+    InitCommonControlsEx(&controls);
+    Gdiplus::GdiplusStartupInput gdiplusInput;
+    if (Gdiplus::GdiplusStartup(&gdiplusToken_, &gdiplusInput, nullptr) != Gdiplus::Ok)
+        gdiplusToken_ = 0; // 初始化失败则退回系统默认图标
     WNDCLASSW wc{};
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = instance;
     wc.lpszClassName = L"LiteWallpaper.Controller";
     RegisterClassW(&wc);
     const UINT dpi = GetDpiForSystem();
-    RECT bounds{0, 0, MulDiv(660, dpi, 96), MulDiv(650, dpi, 96)};
+    RECT bounds{0, 0, MulDiv(660, dpi, 96), MulDiv(700, dpi, 96)};
     AdjustWindowRectExForDpi(&bounds, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
     if (!CreateWindowExW(WS_EX_CONTROLPARENT, wc.lpszClassName, L"轻量动态壁纸", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                          CW_USEDEFAULT, CW_USEDEFAULT, bounds.right - bounds.left, bounds.bottom - bounds.top,
                          nullptr, nullptr, instance, this))
         throw HrError(HRESULT_FROM_WIN32(GetLastError()), "Create controller window");
+    if (gdiplusToken_) {
+        smallIcon_ = MakeBrandIcon(static_cast<UINT>(GetSystemMetrics(SM_CXSMICON)));
+        bigIcon_ = MakeBrandIcon(static_cast<UINT>(GetSystemMetrics(SM_CXICON)));
+        if (smallIcon_) SendMessageW(controller_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon_));
+        if (bigIcon_) SendMessageW(controller_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon_));
+    }
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     Tray(true);
     if (!trayAdded_) throw HrError(E_FAIL, "Create tray icon");
@@ -523,9 +712,13 @@ int App::Run(HINSTANCE instance) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (gdiplusToken_) { Gdiplus::GdiplusShutdown(gdiplusToken_); gdiplusToken_ = 0; }
+    if (smallIcon_) { DestroyIcon(smallIcon_); smallIcon_ = nullptr; }
+    if (bigIcon_) { DestroyIcon(bigIcon_); bigIcon_ = nullptr; }
     return result < 0 ? 1 : exitCode_;
 }
 void App::Shutdown() {
+    web_.Stop();
     if (shuttingDown_) return;
     shuttingDown_ = true;
     eventReceiver = nullptr;

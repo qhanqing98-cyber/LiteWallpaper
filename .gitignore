@@ -1,8 +1,6 @@
 /build/
 /build-*/
 /out/
-/docs/
-/tests/
 /.vs/
 /.workbuddy/
 /.tools/
@@ -18,3 +16,9 @@
 *.lib
 *.exp
 *.zip
+# 第三方依赖（用 scripts\fetch-deps.ps1 拉取，不进仓库）
+/thirdparty/webview2/
+/web/webwallgl.global.min.js
+
+# 本地探针/临时产物
+/webwallpaper-probe/

@@ -5,6 +5,10 @@
 ## 功能特性
 
 - **原生设置窗口**：选择视频、暂停／继续、重新加载、查看当前文件与状态、返回托盘、退出。
+- **壁纸引擎库**：列出 Wallpaper Engine 创意工坊里订阅的全部壁纸（自动从 Steam 注册表 + `libraryfolders.vdf` 定位库目录），带缩略图挑选。
+  - `video` 类型：程序自己解码播放，不需要 Steam；
+  - `scene` / `web` 类型：**由内置的 WebView2 + WebWallGL 实时渲染**（WebGL2，解 `scene.pkg`、跑粒子 / 骨骼 / SceneScript），不需要 Steam、也不需要 WE 在后台；
+  - 内置渲染失败时自动回退到 `wallpaper64.exe -control openWallpaper -file <project.json>`（这条需要 Steam 在后台运行）。
 - **桌面图标后方显示**：挂到 Explorer 的 WorkerW 窗口下，普通应用可以正常覆盖壁纸，壁纸不抢焦点。
 - **硬件解码优先**：将 D3D11 设备交给 Media Engine 请求硬件加速；是否实际使用硬解取决于视频和驱动，不能仅凭 CPU 低就判断。视频帧传到 GPU 表面，不逐帧读回 CPU。
 - **自动暂停**：暂停时渲染线程休眠在条件变量上；主线程仍有每 5 秒一次的桌面健康检查。
@@ -21,6 +25,7 @@
 | 操作系统 | Windows 10 1903+ / Windows 11（x64） |
 | 视频格式 | H.264 MP4；音频轨可有可无，播放时强制静音 |
 | 权限 | 普通用户权限即可，无需管理员 |
+| 额外依赖 | 系统自带 WebView2 Runtime（Win10/11 一般已安装；scene / web 壁纸需要） |
 | 依赖 | 无。仅使用系统自带组件（D3D11 / MF / DXVA） |
 
 ## 构建
@@ -28,8 +33,11 @@
 需要 Visual Studio 2022（含 C++ 桌面开发组件和内置 CMake）：
 
 ```powershell
+scripts\fetch-deps.ps1       # 首次：拉 WebView2 SDK 与 WebWallGL（不进仓库）
 scripts\build.ps1            # 配置 + 编译 + 跑单元测试
 ```
+
+`fetch-deps.ps1` 会把 WebView2 SDK（NuGet）和 WebWallGL 渲染脚本分别放到 `thirdparty\webview2\` 与 `web\`，两处都已写进 `.gitignore`；换机器或升级依赖时重跑一次即可。
 
 产物：`build\Release\LiteWallpaper.exe`
 
@@ -67,7 +75,12 @@ scripts\install.ps1 -ExePath build\Release\LiteWallpaper.exe
 
 ## 使用
 
-双击 `LiteWallpaper.exe` 打开设置窗口。点击 **选择视频…**，选择本地 H.264 MP4 后自动应用到主屏幕；可以使用 **暂停播放 / 继续播放** 和 **重新加载** 控制当前视频。未选视频时，窗口会显示操作提示。
+双击 `LiteWallpaper.exe` 打开设置窗口。点击 **选择视频…**，选择本地 H.264 MP4 后自动应用到主屏幕；也可以点 **壁纸引擎库…**（托盘右键菜单里同样有「从壁纸引擎库选择…」），从 Wallpaper Engine 创意工坊订阅的壁纸里挑一个：
+
+- **视频**：直接播放，不需要 Steam；
+- **场景 / 网页**：由内置 WebView2 + WebWallGL 渲染，直接铺到桌面图标后面（不需要 Steam）。复杂工坊项目如果渲染失败，会自动回退到 Wallpaper Engine（那时才需要 Steam 在后台）。
+
+可以使用 **暂停播放 / 继续播放** 和 **重新加载** 控制当前视频。未选视频时，窗口会显示操作提示。
 
 **全屏／最大化时自动暂停** 默认开启。关闭后，即使主屏幕被窗口遮住，壁纸仍继续解码和播放，因此可能增加耗电。此开关不会取消手动暂停，也不会影响锁屏、息屏或睡眠时的自动暂停；勾选状态会保存，下次启动恢复。
 
@@ -102,6 +115,9 @@ scripts\install.ps1 -ExePath build\Release\LiteWallpaper.exe
 ```
 main.cpp (App)          消息循环、操作路由、托盘、设置保存、生命周期
   ├─ settings.cpp       中文原生设置窗口、按钮、状态、DPI 布局
+  ├─ workshop.cpp       定位 Steam 库 → 创意工坊 431960 → 解析 project.json（只取 video）
+  ├─ library.cpp        创意工坊选择对话框（GDI+ 缩略图、键盘可操作）
+  ├─ webhost.cpp        WebView2 + WebWallGL：scene / web 壁纸渲染到 WorkerW（web/ 目录是页面与引擎脚本）
   ├─ desktop.cpp        找到 Progman → 0x052C → WorkerW，创建壁纸子窗口
   ├─ player.cpp         D3D11 设备 + Media Engine 硬解 + 独立渲染线程
   └─ policy.h           纯逻辑：PlaybackState → ShouldPlay（单元测试覆盖）
@@ -144,3 +160,9 @@ scripts\measure.ps1 -Video test.mp4 -Seconds 60  # 冒烟 + CPU/内存采样
 - 只根据不透明前台窗口判断覆盖，不计算多个普通窗口拼接的遮挡；透明或异形窗口会保守地继续播放。
 - WorkerW 属于 Explorer 的内部行为，系统更新可能改变结构；挂载失败会停止播放并提示。
 - 不保证任意视频循环衔接都没有间隙，也未证明比 Wallpaper Engine 更省电。
+
+## 第三方组件与许可
+
+- **WebWallGL**（MIT）——浏览器端 Wallpaper Engine 壁纸渲染核心，本项目的 scene / web 渲染由它提供；脚本随程序放在 `web/webwallgl.global.min.js`，许可见 `web/webwallgl-LICENSE.txt`。
+- **Microsoft WebView2 SDK**——宿主网页渲染，按 Microsoft 的 WebView2 SDK 许可使用；运行需要系统已安装 WebView2 Runtime。
+- 壁纸素材（`scene.pkg`、贴图、音视频）版权归各自作者，仅在本机播放，不随程序分发。
