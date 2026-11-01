@@ -9,6 +9,8 @@
   - `video` 类型：程序自己解码播放，不需要 Steam；
   - `scene` / `web` 类型：**由内置的 WebView2 + WebWallGL 实时渲染**（WebGL2，解 `scene.pkg`、跑粒子 / 骨骼 / SceneScript），不需要 Steam、也不需要 WE 在后台；
   - 内置渲染失败时自动回退到 `wallpaper64.exe -control openWallpaper -file <project.json>`（这条需要 Steam 在后台运行）。
+  - 记住上次用的壁纸（视频或场景 / 网页），下次启动自动恢复；
+  - 全屏、锁屏、手动暂停时停掉场景渲染，省 GPU 与电量；首帧超过 30 秒自动回退到 Wallpaper Engine。
 - **桌面图标后方显示**：挂到 Explorer 的 WorkerW 窗口下，普通应用可以正常覆盖壁纸，壁纸不抢焦点。
 - **硬件解码优先**：将 D3D11 设备交给 Media Engine 请求硬件加速；是否实际使用硬解取决于视频和驱动，不能仅凭 CPU 低就判断。视频帧传到 GPU 表面，不逐帧读回 CPU。
 - **自动暂停**：暂停时渲染线程休眠在条件变量上；主线程仍有每 5 秒一次的桌面健康检查。

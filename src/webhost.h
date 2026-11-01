@@ -23,7 +23,14 @@ public:
     bool Active() const;
     void Resize();
 
+    // 全屏 / 锁屏 / 手动暂停时停掉渲染（省 GPU 与电量），恢复时接着画。
+    void SetPaused(bool paused);
+    void Reload();
+    // 首帧是否已经出来：没出来之前不显示窗口，也不算"已就位"。
+    bool Ready() const;
+
+    struct Impl; // 实现细节，公开只为同文件里的窗口回调使用
+
 private:
-    struct Impl;
     Impl* impl_{};
 };

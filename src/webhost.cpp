@@ -76,10 +76,17 @@ std::wstring UserDataFolder() {
     return path;
 }
 
+constexpr UINT_PTR kWatchdogTimer = 1;
+void FireWatchdog(HWND surface); // 定义在 Impl 之后
+
 LRESULT CALLBACK SurfaceProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (message == WM_NCHITTEST) return HTTRANSPARENT; // 壁纸不吃鼠标
     if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_TIMER && wp == kWatchdogTimer) {
+        FireWatchdog(hwnd);
+        return 0;
+    }
     return DefWindowProcW(hwnd, message, wp, lp);
 }
 } // namespace
@@ -92,7 +99,18 @@ struct WebWallpaper::Impl {
     ErrorHandler onError;
     MessageHandler onMessage;
     bool shown{};
+    bool paused{};
 };
+
+namespace {
+// 首帧看门狗：30 秒还没 ready 就当作这次渲染失败，让调用方回退到 Wallpaper Engine。
+void FireWatchdog(HWND surface) {
+    KillTimer(surface, kWatchdogTimer);
+    auto* impl = reinterpret_cast<WebWallpaper::Impl*>(GetWindowLongPtrW(surface, GWLP_USERDATA));
+    if (!impl || impl->shown || !impl->onError) return;
+    impl->onError(L"首帧超时（30 秒）：这个场景可能不被支持，或资源太大");
+}
+} // namespace
 
 WebWallpaper::WebWallpaper() : impl_(new Impl()) {}
 
@@ -103,6 +121,30 @@ WebWallpaper::~WebWallpaper() {
 
 bool WebWallpaper::Active() const {
     return impl_ && impl_->controller;
+}
+
+bool WebWallpaper::Ready() const {
+    return impl_ && impl_->shown;
+}
+
+void WebWallpaper::Reload() {
+    if (impl_ && impl_->webview) {
+        impl_->shown = false;
+        if (impl_->surface) {
+            ShowWindow(impl_->surface, SW_HIDE);
+            SetTimer(impl_->surface, kWatchdogTimer, 30000, nullptr);
+        }
+        impl_->webview->Reload();
+    }
+}
+
+void WebWallpaper::SetPaused(bool paused) {
+    if (!impl_ || impl_->paused == paused) return;
+    impl_->paused = paused;
+    // 不可见 = Chromium 停止合成与 rAF，这是最省电的一档；再给页面发条消息，让它停掉自己的循环。
+    if (impl_->controller) impl_->controller->put_IsVisible(paused ? FALSE : TRUE);
+    if (impl_->webview)
+        impl_->webview->PostWebMessageAsJson(paused ? L"{\"cmd\":\"pause\"}" : L"{\"cmd\":\"resume\"}");
 }
 
 void WebWallpaper::Resize() {
@@ -124,7 +166,11 @@ void WebWallpaper::Stop() {
         impl_->controller.Reset();
     }
     impl_->webview.Reset();
-    if (impl_->surface && IsWindow(impl_->surface)) DestroyWindow(impl_->surface);
+    if (impl_->surface && IsWindow(impl_->surface)) {
+        KillTimer(impl_->surface, kWatchdogTimer);
+        SetWindowLongPtrW(impl_->surface, GWLP_USERDATA, 0);
+        DestroyWindow(impl_->surface);
+    }
     impl_->surface = nullptr;
     impl_->worker = nullptr;
     impl_->shown = false;
@@ -166,6 +212,7 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
     MapWindowPoints(HWND_DESKTOP, worker, reinterpret_cast<POINT*>(&target), 2);
     SetWindowPos(impl_->surface, HWND_BOTTOM, target.left, target.top, target.right - target.left,
                  target.bottom - target.top, SWP_NOACTIVATE);
+    SetWindowLongPtrW(impl_->surface, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(impl_));
 
     // 2) 起 WebView2：把 app.local 指到 exe\web，wallpaper.local 指到工坊目录。
     const std::wstring webRoot = WebRoot();
@@ -190,7 +237,7 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
                 environment->CreateCoreWebView2Controller(
                     surface,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [this, environment, workshopRoot, webRoot, url](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
+                        [this, surface, environment, workshopRoot, webRoot, url](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
                             if (FAILED(hr) || !controller) {
                                 if (impl_->onError) impl_->onError(L"WebView2 控制器创建失败");
                                 return S_OK;
@@ -221,6 +268,7 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
                                             if (impl_->onMessage) impl_->onMessage(message);
                                             if (message.find(L"\"ready\"") != std::wstring::npos && impl_->surface) {
                                                 impl_->shown = true;
+                                                KillTimer(impl_->surface, kWatchdogTimer);
                                                 ShowWindow(impl_->surface, SW_SHOWNOACTIVATE);
                                             } else if (message.find(L"\"error\"") != std::wstring::npos) {
                                                 if (impl_->onError) impl_->onError(L"页面报告渲染错误");
@@ -247,6 +295,7 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
                                 nullptr);
 
                             webview->Navigate(url.c_str());
+                            SetTimer(surface, kWatchdogTimer, 30000, nullptr);
                             return S_OK;
                         })
                         .Get());

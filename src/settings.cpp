@@ -147,6 +147,37 @@ void SettingsView::SetText(HWND control, const std::wstring& text) {
 void SettingsView::Update(const SettingsModel& m) {
     if (!parent_) return;
     std::wstring status, detail;
+    if (m.web) {
+        if (m.state.failed) { status = L"这个场景没能渲染"; detail = L"可以重新加载，或换一张；复杂场景也可交给 Wallpaper Engine。"; }
+        else if (!m.state.loaded) { status = L"正在打开壁纸…"; detail = L"正在定位创意工坊目录，稍后自动应用。"; }
+        else if (m.state.manualPause) { status = L"已手动暂停"; detail = L"点击“继续播放”恢复；系统状态变化不会取消你的暂停。"; }
+        else if (m.active) { status = L"正在渲染"; detail = L"场景壁纸已应用到主屏幕，由内置 WebGL 引擎实时绘制。"; }
+        else if (!m.state.attached) { status = L"正在准备场景…"; detail = L"首次加载较大的场景需要几秒，完成后自动显示。"; }
+        else if (m.state.locked) { status = L"已自动暂停 · 屏幕锁定"; detail = L"解锁并显示桌面后会自动恢复渲染。"; }
+        else if (m.state.displayOff || m.state.suspended) { status = L"已自动暂停 · 屏幕休眠"; detail = L"屏幕唤醒并显示桌面后会自动恢复渲染。"; }
+        else if (m.state.covered && m.pauseCovered) { status = L"已自动暂停 · 桌面被遮挡"; detail = L"离开全屏或最大化窗口后恢复，也可以关闭下方开关。"; }
+        else { status = L"正在恢复场景"; detail = L"等待壁纸窗口就绪；若未恢复，请尝试重新加载。"; }
+        SetText(status_, status);
+        SetText(detail_, detail);
+        SetText(fileLabel_, L"当前壁纸");
+        SetText(filename_, m.video);
+        SetText(path_, L"由内置 WebGL 引擎渲染，不需要 Wallpaper Engine。");
+        SetText(pause_, m.state.manualPause ? L"继续播放(&P)" : L"暂停播放(&P)");
+        ShowWindow(progress_, m.state.loaded && !m.state.attached && !m.state.failed ? SW_SHOW : SW_HIDE);
+        ShowWindow(pause_, SW_SHOW);
+        ShowWindow(reload_, SW_SHOW);
+        if (emptyState_) { emptyState_ = false; Layout(); }
+        EnableWindow(pause_, m.state.loaded && !m.state.failed);
+        EnableWindow(reload_, true);
+        SendMessageW(covered_, BM_SETCHECK, m.pauseCovered ? BST_CHECKED : BST_UNCHECKED, 0);
+        SetText(error_, L"");
+        if (m.state.failed) dotState_ = DotState::Failed;
+        else if (m.active) dotState_ = DotState::Playing;
+        else dotState_ = DotState::Paused;
+        InvalidateRect(dot_, nullptr, FALSE);
+        return;
+    }
+    SetText(fileLabel_, L"当前视频");
     if (m.state.failed) { status = L"这段视频暂时无法播放"; detail = L"可以重新加载，或选择另一段 H.264 MP4 视频。"; }
     else if (m.video.empty()) { status = L"选择你的第一段视频"; detail = L"选择本地 H.264 MP4，作为静音循环的桌面背景。"; }
     else if (!m.state.loaded) { status = L"正在加载视频…"; detail = L"正在准备播放资源，完成后会自动应用到桌面。"; }

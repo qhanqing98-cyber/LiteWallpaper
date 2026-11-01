@@ -140,6 +140,7 @@ private:
     void ChooseVideo();
     void ChooseFromWorkshop();
     void OpenWithWebWallpaper(const WorkshopItem& item);
+    void RestoreWallpaper(const std::string& bytes);
     void OpenWithWallpaperEngine(const WorkshopItem& item);
     void Notify(const std::wstring& message);
     void LoadVideo(const std::wstring& path);
@@ -161,6 +162,8 @@ private:
     SettingsView settings_;
     DesktopHost desktop_;
     WebWallpaper web_;
+    bool webMode_{};
+    std::wstring webKind_, webProject_, webTitle_;
     Player player_;
     PlaybackState state_;
     bool active_{}, shuttingDown_{}, choosing_{}, trayAdded_{}, mediaStarted_{};
@@ -206,10 +209,10 @@ void App::Report(const std::wstring& message) {
     wcscpy_s(icon.szInfoTitle, L"轻量动态壁纸");
     wcsncpy_s(icon.szInfo, message.c_str(), _TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY, &icon);
-    settings_.Update({video_, lastError_, state_, active_, pauseCovered_});
+    settings_.Update({video_, lastError_, state_, active_, pauseCovered_, webMode_});
 }
 void App::Tray(bool add) {
-    settings_.Update({video_, lastError_, state_, active_, pauseCovered_});
+    settings_.Update({video_, lastError_, state_, active_, pauseCovered_, webMode_});
     NOTIFYICONDATAW icon{sizeof(icon)};
     icon.hWnd = controller_;
     icon.uID = 1;
@@ -253,7 +256,7 @@ void App::Menu() {
     Command(choice);
 }
 void App::ShowSettings() {
-    settings_.Update({video_, lastError_, state_, active_, pauseCovered_});
+    settings_.Update({video_, lastError_, state_, active_, pauseCovered_, webMode_});
     ShowWindow(controller_, IsIconic(controller_) ? SW_RESTORE : SW_SHOW);
     // 首次 ShowWindow 可能采用启动器传入的 SW_HIDE；显式打开设置时必须确保可见。
     if (!IsWindowVisible(controller_)) ShowWindow(controller_, SW_SHOW);
@@ -267,6 +270,8 @@ void App::Command(UINT id) {
     else if (id == ID_PAUSE && state_.loaded && !state_.failed) {
         state_.manualPause = !state_.manualPause;
         UpdatePlaybackState();
+} else if (id == ID_RELOAD && webMode_) {
+        web_.Reload();
     } else if (id == ID_RELOAD && !video_.empty()) {
         const auto path = video_;
         LoadVideo(path);
@@ -359,9 +364,15 @@ void App::OpenWithWebWallpaper(const WorkshopItem& item) {
     player_.Shutdown();
     desktop_.Show(false);
     desktop_.Destroy();
-    video_.clear();
+    webMode_ = true;
+    webKind_ = item.kind == WorkshopKind::Web ? L"web" : L"scene";
+    webProject_ = item.project;
+    webTitle_ = item.title;
+    video_ = (item.kind == WorkshopKind::Web ? L"网页壁纸：" : L"场景壁纸：") + item.title; // 设置窗口里显示用
     state_ = PlaybackState{};
+    state_.loaded = true;
     active_ = false;
+    SavePath(); // 记住这张壁纸，重启后自动恢复
     Log(L"WebWallGL scene: " + item.project);
     Notify(L"正在用内置 WebGL 引擎渲染：" + item.title);
 }
@@ -406,13 +417,65 @@ void App::SavePath() {
     const auto target = directory_ / L"video.txt";
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out << Utf8(video_);
+        if (webMode_) {
+            // scene / web：记住类型、工程路径和标题，重启后能直接恢复。
+            out << "kind=" << Utf8(webKind_) << "\n"
+                << "path=" << Utf8(webProject_) << "\n"
+                << "title=" << Utf8(webTitle_) << "\n";
+        } else {
+            out << "kind=video\n" << "path=" << Utf8(video_) << "\n";
+        }
         out.flush();
-        if (!out) { Report(L"视频已加载，但无法保存上次使用的路径。"); return; }
+        if (!out) {
+            Report(L"壁纸已显示，但无法保存上次使用的壁纸。");
+            return;
+        }
     }
-    if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        Report(L"视频已加载，但无法更新设置文件。");
+    // 杀毒/索引服务偶尔会短暂占着文件，重试几次，再退化成直接覆盖写。
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+        Sleep(60);
+    }
+    {
+        std::ofstream direct(target, std::ios::binary | std::ios::trunc);
+        if (webMode_) {
+            direct << "kind=" << Utf8(webKind_) << "\n" << "path=" << Utf8(webProject_) << "\n"
+                   << "title=" << Utf8(webTitle_) << "\n";
+        } else {
+            direct << "kind=video\n" << "path=" << Utf8(video_) << "\n";
+        }
+        direct.flush();
+        if (direct) { std::error_code ignored; fs::remove(temp, ignored); return; }
+    }
+    Log(L"WARN 无法保存上次使用的壁纸（文件被占用）");
 }
+void App::RestoreWallpaper(const std::string& bytes) {
+    if (bytes.rfind("kind=", 0) != 0) { // 旧格式：只有一行视频路径
+        const auto legacy = FromUtf8(bytes);
+        if (!legacy.empty()) LoadVideo(legacy);
+        return;
+    }
+    std::wstring kind, path, title;
+    std::istringstream stream(bytes);
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (line.rfind("kind=", 0) == 0) kind = FromUtf8(line.substr(5));
+        else if (line.rfind("path=", 0) == 0) path = FromUtf8(line.substr(5));
+        else if (line.rfind("title=", 0) == 0) title = FromUtf8(line.substr(6));
+    }
+    if (kind == L"scene" || kind == L"web") {
+        std::error_code ec;
+        if (path.empty() || !fs::is_regular_file(path, ec)) return; // 壁纸被删了就安静地不动
+        WorkshopItem item;
+        item.kind = kind == L"web" ? WorkshopKind::Web : WorkshopKind::Scene;
+        item.project = path;
+        item.title = title.empty() ? fs::path(path).parent_path().filename().wstring() : title;
+        OpenWithWebWallpaper(item);
+        return;
+    }
+    if (!path.empty()) LoadVideo(path);
+}
+
 void App::SavePreferences() {
     if (options_.noSettings) return;
     const auto file = directory_ / L"settings.ini";
@@ -421,6 +484,7 @@ void App::SavePreferences() {
 }
 void App::LoadVideo(const std::wstring& path) {
     web_.Stop();   // 换回视频时收掉 WebView2 壁纸
+    webMode_ = false;
     KillTimer(controller_, TIMER_LOAD);
     ++generation_; // 旧视频的异步通知到达时会被忽略。
     player_.Shutdown();
@@ -447,6 +511,21 @@ void App::LoadVideo(const std::wstring& path) {
     Tray(false);
 }
 void App::UpdatePlaybackState() {
+    if (webMode_) {
+        // scene / web 壁纸：暂停就是让 WebView2 停渲染，跟播放器无关。
+        state_.attached = web_.Ready();
+        state_.covered = !options_.preview && PrimaryCovered(nullptr, controller_);
+        const bool wanted = ShouldPlay(state_, pauseCovered_);
+        if (wanted != active_) {
+            web_.SetPaused(!wanted);
+            active_ = wanted;
+            Log(std::wstring(active_ ? L"PLAY" : L"PAUSE") + L" web=1 manual=" + std::to_wstring(state_.manualPause) +
+                L" locked=" + std::to_wstring(state_.locked) + L" displayOff=" + std::to_wstring(state_.displayOff) +
+                L" covered=" + std::to_wstring(state_.covered));
+        }
+        Tray(false);
+        return;
+    }
     state_.attached = desktop_.Healthy();
     state_.covered = !options_.preview && PrimaryCovered(desktop_.Window(), controller_);
     const bool wanted = ShouldPlay(state_, pauseCovered_);
@@ -466,8 +545,10 @@ void App::UpdatePlaybackState() {
         }
     }
     Tray(false);
+
 }
 void App::RecoverDesktop(bool force) {
+    if (webMode_) return;
     if (options_.preview || video_.empty() || state_.suspended || state_.locked || state_.displayOff) return;
     if (!force && desktop_.Healthy()) return;
     if (!force && recoveryAttempts_ >= 3) return;
@@ -513,8 +594,7 @@ void App::Start() {
         if (fs::exists(config, ec) && fs::file_size(config, ec) < 128 * 1024) {
             std::ifstream in(config, std::ios::binary);
             const std::string bytes((std::istreambuf_iterator<char>(in)), {});
-            const auto path = FromUtf8(bytes);
-            if (!path.empty()) LoadVideo(path);
+            RestoreWallpaper(bytes);
         }
     }
     Tray(false);

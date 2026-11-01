@@ -13,24 +13,39 @@
   const post = (message) => { try { chrome.webview.postMessage(message); } catch (e) { } };
   post({ phase: 'boot' });
 
+  let paused = false;
+  let scene = null;
+  let frames = 0;
+
+  // 宿主（C++）通过 postMessage 发暂停/继续：全屏、锁屏、手动暂停都会走到这里。
+  try {
+    chrome.webview.addEventListener('message', (event) => {
+      const cmd = event.data && event.data.cmd;
+      if (cmd === 'pause') paused = true;
+      else if (cmd === 'resume') paused = false;
+    });
+  } catch (e) { }
+
+  const tick = () => {
+    if (!paused) frames++;
+    requestAnimationFrame(tick);
+  };
+
   try {
     if (!window.WebWallGL) throw new Error('webwallgl 未加载');
-    const scene = await WebWallGL.mount(document.getElementById('host'), {
+    scene = await WebWallGL.mount(document.getElementById('host'), {
       source: WebWallGL.httpSource(`https://wallpaper.local/${id}/`),
       fit: 'cover',
       fps: 60,
       volume: 0,
     });
 
-    let frames = 0;
-    const tick = () => { frames++; requestAnimationFrame(tick); };
     requestAnimationFrame(tick);
     post({ phase: 'ready', id });
 
-    // 定期回报，宿主用来写日志/排查
-    setInterval(() => post({ phase: 'tick', id, frames }), 5000);
+    setInterval(() => post({ phase: 'tick', id, frames, paused }), 5000);
     if (scene && typeof scene.setAudio === 'function') {
-      try { scene.setAudio(null); } catch (e) { }   // 桌面壁纸默认不要音频可视化
+      try { scene.setAudio(null); } catch (e) { }   // 桌面壁纸不做音频可视化
     }
   } catch (e) {
     post({ phase: 'error', id, error: String((e && e.message) || e) });

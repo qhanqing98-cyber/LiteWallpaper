@@ -13,7 +13,7 @@ bool SystemUsesLightTheme();
 struct SettingsModel {
     std::wstring video, error;
     PlaybackState state;
-    bool active{}, pauseCovered{true};
+    bool active{}, pauseCovered{true}, web{false};
 };
 class SettingsView {
 public:
