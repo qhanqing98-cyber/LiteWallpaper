@@ -41,9 +41,20 @@ BOOL CALLBACK FindWorkerProc(HWND top, LPARAM data) {
 HWND FindWallpaperWorker() {
     HWND progman = FindWindowW(L"Progman", nullptr);
     if (!progman) return nullptr;
-    DWORD_PTR ignored{};
-    if (!SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, &ignored)) return nullptr;
+
     WorkerSearch search;
+    GetWindowThreadProcessId(progman, &search.explorer);
+    EnumWindows(FindWorkerProc, reinterpret_cast<LPARAM>(&search));
+    if (search.worker) return search.worker; // 已有现成的就复用，别再让 Explorer 新建
+
+    // 0x052C 会让 Explorer 生成一个图标后面的 WorkerW；每发一次就多一个窗口，所以每个进程只发一次。
+    static bool triggered = false;
+    if (!triggered) {
+        DWORD_PTR ignored{};
+        SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, &ignored);
+        triggered = true;
+    }
+    search.worker = nullptr;
     GetWindowThreadProcessId(progman, &search.explorer);
     EnumWindows(FindWorkerProc, reinterpret_cast<LPARAM>(&search));
     return search.worker;
