@@ -1,4 +1,5 @@
 #include "webhost.h"
+#include "diag.h"
 #include <WebView2.h>
 #include <WebView2EnvironmentOptions.h>
 #include <wrl/event.h>
@@ -92,6 +93,7 @@ constexpr UINT_PTR kWatchdogTimer = 1;
 constexpr UINT_PTR kPointerTimer = 2;
 void FireWatchdog(HWND surface); // 定义在 Impl 之后
 void PollPointer(HWND surface);  // 定义在 Impl 之后
+void ResizeSurface(WebWallpaper::Impl* impl); // 定义在 Impl 之后
 
 LRESULT CALLBACK SurfaceProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
@@ -116,6 +118,8 @@ struct WebWallpaper::Impl {
     EventRegistrationToken messageToken{};
     ErrorHandler onError;
     MessageHandler onMessage;
+    // 每次 Play/Stop 递增：回调带着自己那次的值回来，对不上就说明这次播放已经结束。
+    unsigned generation{};
     bool shown{};
     bool paused{};
     bool pointerInside{};
@@ -183,13 +187,23 @@ void PollPointer(HWND surface) {
     swprintf_s(json, L"{\"cmd\":\"pointer\",\"u\":%.4f,\"v\":%.4f,\"buttons\":%d}", u, v, buttons);
     impl->webview->PostWebMessageAsJson(json);
 }
+
+// 供 WebView2 回调使用：回调里没有 WebWallpaper 实例，只有 Impl 的共享所有权。
+void ResizeSurface(WebWallpaper::Impl* impl) {
+    if (!impl || !impl->controller || !impl->surface) return;
+    RECT client{};
+    GetClientRect(impl->surface, &client);
+    RECT bounds{0, 0, client.right, client.bottom};
+    impl->controller->put_Bounds(bounds);
+}
 } // namespace
 
-WebWallpaper::WebWallpaper() : impl_(new Impl()) {}
+WebWallpaper::WebWallpaper() : impl_(std::make_shared<Impl>()) {}
 
 WebWallpaper::~WebWallpaper() {
     Stop();
-    delete impl_;
+    // 不 delete：可能还有晚到的 WebView2 回调持有它，最后一份引用释放时才真正销毁。
+    impl_.reset();
 }
 
 bool WebWallpaper::Active() const {
@@ -221,15 +235,15 @@ void WebWallpaper::SetPaused(bool paused) {
 }
 
 void WebWallpaper::Resize() {
-    if (!impl_ || !impl_->controller || !impl_->surface) return;
-    RECT client{};
-    GetClientRect(impl_->surface, &client);
-    RECT bounds{0, 0, client.right, client.bottom};
-    impl_->controller->put_Bounds(bounds);
+    ResizeSurface(impl_.get());
 }
 
 void WebWallpaper::Stop() {
     if (!impl_) return;
+    // 先让飞行中的回调失效：它们醒来发现 generation 变了就直接返回。
+    ++impl_->generation;
+    impl_->onError = nullptr;
+    impl_->onMessage = nullptr;
     if (impl_->webview && impl_->messageToken.value) {
         impl_->webview->remove_WebMessageReceived(impl_->messageToken);
         impl_->messageToken.value = 0;
@@ -253,8 +267,13 @@ void WebWallpaper::Stop() {
 bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, const std::wstring& projectId,
                         ErrorHandler onError, MessageHandler onMessage) {
     Stop();
-    impl_->onError = std::move(onError);
-    impl_->onMessage = std::move(onMessage);
+    if (!impl_) return false;
+    // 回调只持有 Impl 的共享所有权（不碰 WebWallpaper 实例）：WebView2 的环境创建是异步的，
+    // 回调可能在 Stop() 之后、甚至 WebWallpaper 已经销毁之后才到，此时它只应安全地什么也不做。
+    const std::shared_ptr<Impl> impl = impl_;
+    impl->onError = std::move(onError);
+    impl->onMessage = std::move(onMessage);
+    const unsigned generation = ++impl->generation;
 
     // 1) 建一个挂在 WorkerW 下的子窗口，WebView2 就画在它上面。
     static bool registered = false;
@@ -270,28 +289,27 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
 
     const HWND worker = FindWallpaperWorker();
     if (!worker) return false;
-    impl_->worker = worker;
+    impl->worker = worker;
 
     const RECT screen = PrimaryBounds();
-    impl_->surface = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kClassName, L"LiteWallpaper.Web",
-                                     WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0,
-                                     screen.right - screen.left, screen.bottom - screen.top, worker, nullptr,
-                                     instance, nullptr);
-    if (!impl_->surface) {
-        impl_->worker = nullptr;
+    impl->surface = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kClassName, L"LiteWallpaper.Web",
+                                    WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0,
+                                    screen.right - screen.left, screen.bottom - screen.top, worker, nullptr,
+                                    instance, nullptr);
+    if (!impl->surface) {
+        impl->worker = nullptr;
         return false;
     }
 
     RECT target = screen;
     MapWindowPoints(HWND_DESKTOP, worker, reinterpret_cast<POINT*>(&target), 2);
-    SetWindowPos(impl_->surface, HWND_BOTTOM, target.left, target.top, target.right - target.left,
+    SetWindowPos(impl->surface, HWND_BOTTOM, target.left, target.top, target.right - target.left,
                  target.bottom - target.top, SWP_NOACTIVATE);
-    SetWindowLongPtrW(impl_->surface, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(impl_));
+    SetWindowLongPtrW(impl->surface, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(impl.get()));
 
     // 2) 起 WebView2：把 app.local 指到 exe\web，wallpaper.local 指到工坊目录。
     const std::wstring webRoot = WebRoot();
     const std::wstring url = std::wstring(L"https://") + kAppHost + L"/player.html?id=" + projectId;
-    const HWND surface = impl_->surface;
 
     // 壁纸窗口永远被别的窗口盖着，Chromium 默认会把"被遮挡窗口"降频到几乎不渲染；
     // 关掉原生遮挡检测与后台节流，动画才会一直跑。
@@ -303,77 +321,114 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
     const HRESULT started = CreateCoreWebView2EnvironmentWithOptions(
         nullptr, UserDataFolder().c_str(), options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [this, surface, workshopRoot, webRoot, url](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
-                if (FAILED(result) || !environment) {
-                    if (impl_->onError) impl_->onError(L"WebView2 环境初始化失败（运行时是否已安装？）");
-                    return S_OK;
-                }
-                environment->CreateCoreWebView2Controller(
-                    surface,
-                    Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [this, surface, environment, workshopRoot, webRoot, url](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
-                            if (FAILED(hr) || !controller) {
-                                if (impl_->onError) impl_->onError(L"WebView2 控制器创建失败");
+            [impl, generation, workshopRoot, webRoot, url](HRESULT result,
+                                                          ICoreWebView2Environment* environment) -> HRESULT {
+                diag::SetStage(diag::WebCallback);
+                // 回调里抛出的异常会穿过 COM 边界把整个进程带走，所以这里只做"报告 + 返回"。
+                try {
+                    if (generation != impl->generation) return S_OK; // 这次播放已经结束
+                    if (FAILED(result) || !environment) {
+                        if (impl->onError) impl->onError(L"WebView2 环境初始化失败（运行时是否已安装？）");
+                        return S_OK;
+                    }
+                    environment->CreateCoreWebView2Controller(
+                        impl->surface,
+                        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                            [impl, generation, environment, workshopRoot, webRoot, url](
+                                HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
+                                diag::SetStage(diag::WebCallback);
+                                try {
+                                    if (generation != impl->generation) return S_OK;
+                                    if (FAILED(hr) || !controller) {
+                                        if (impl->onError) impl->onError(L"WebView2 控制器创建失败");
+                                        return S_OK;
+                                    }
+                                    impl->controller = controller;
+                                    controller->put_IsVisible(TRUE);
+                                    ResizeSurface(impl.get());
+
+                                    ComPtr<ICoreWebView2> webview;
+                                    controller->get_CoreWebView2(&webview);
+                                    impl->webview = webview;
+
+                                    ComPtr<ICoreWebView2_3> webview3;
+                                    if (SUCCEEDED(webview.As(&webview3))) {
+                                        webview3->SetVirtualHostNameToFolderMapping(
+                                            kAppHost, webRoot.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+                                        webview3->SetVirtualHostNameToFolderMapping(
+                                            kWallpaperHost, workshopRoot.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+                                    }
+
+                                    webview->add_WebMessageReceived(
+                                        Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+                                            [impl, generation](ICoreWebView2*,
+                                                               ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                                                try {
+                                                    if (generation != impl->generation) return S_OK;
+                                                    LPWSTR json{};
+                                                    if (SUCCEEDED(args->get_WebMessageAsJson(&json)) && json) {
+                                                        const std::wstring message(json);
+                                                        CoTaskMemFree(json);
+                                                        if (impl->onMessage) impl->onMessage(message);
+                                                        if (message.find(L"\"ready\"") != std::wstring::npos &&
+                                                            impl->surface) {
+                                                            impl->shown = true;
+                                                            KillTimer(impl->surface, kWatchdogTimer);
+                                                            ShowWindow(impl->surface, SW_SHOWNOACTIVATE);
+                                                            SetTimer(impl->surface, kPointerTimer, 33, nullptr);
+                                                        } else if (message.find(L"\"error\"") != std::wstring::npos) {
+                                                            if (impl->onError) impl->onError(L"页面报告渲染错误");
+                                                        }
+                                                    }
+                                                } catch (...) {
+                                                    diag::Mark(L"WARN", L"网页消息回调异常");
+                                                }
+                                                return S_OK;
+                                            })
+                                            .Get(),
+                                        &impl->messageToken);
+
+                                    webview->add_NavigationCompleted(
+                                        Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                                            [impl, generation](ICoreWebView2*,
+                                                               ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                                                try {
+                                                    if (generation != impl->generation) return S_OK;
+                                                    BOOL ok = FALSE;
+                                                    args->get_IsSuccess(&ok);
+                                                    if (!ok) {
+                                                        COREWEBVIEW2_WEB_ERROR_STATUS status{};
+                                                        args->get_WebErrorStatus(&status);
+                                                        if (impl->onError)
+                                                            impl->onError(L"页面加载失败，错误码 " +
+                                                                          std::to_wstring(static_cast<int>(status)));
+                                                    }
+                                                } catch (...) {
+                                                    diag::Mark(L"WARN", L"导航完成回调异常");
+                                                }
+                                                return S_OK;
+                                            })
+                                            .Get(),
+                                        nullptr);
+
+                                    webview->Navigate(url.c_str());
+                                    if (impl->surface) SetTimer(impl->surface, kWatchdogTimer, 30000, nullptr);
+                                } catch (const std::exception& e) {
+                                    diag::Mark(L"ERROR", L"WebView2 控制器回调异常: " + diag::FromUtf8(e.what()));
+                                    if (generation == impl->generation && impl->onError)
+                                        impl->onError(L"WebView2 初始化过程中出错");
+                                } catch (...) {
+                                    diag::Mark(L"ERROR", L"WebView2 控制器回调未知异常");
+                                }
                                 return S_OK;
-                            }
-                            impl_->controller = controller;
-                            controller->put_IsVisible(TRUE);
-                            Resize();
-
-                            ComPtr<ICoreWebView2> webview;
-                            controller->get_CoreWebView2(&webview);
-                            impl_->webview = webview;
-
-                            ComPtr<ICoreWebView2_3> webview3;
-                            if (SUCCEEDED(webview.As(&webview3))) {
-                                webview3->SetVirtualHostNameToFolderMapping(
-                                    kAppHost, webRoot.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
-                                webview3->SetVirtualHostNameToFolderMapping(
-                                    kWallpaperHost, workshopRoot.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
-                            }
-
-                            webview->add_WebMessageReceived(
-                                Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-                                    [this](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
-                                        LPWSTR json{};
-                                        if (SUCCEEDED(args->get_WebMessageAsJson(&json)) && json) {
-                                            const std::wstring message(json);
-                                            CoTaskMemFree(json);
-                                            if (impl_->onMessage) impl_->onMessage(message);
-                                            if (message.find(L"\"ready\"") != std::wstring::npos && impl_->surface) {
-                                                impl_->shown = true;
-                                                KillTimer(impl_->surface, kWatchdogTimer);
-                                                ShowWindow(impl_->surface, SW_SHOWNOACTIVATE);
-                                                SetTimer(impl_->surface, kPointerTimer, 33, nullptr);
-                                            } else if (message.find(L"\"error\"") != std::wstring::npos) {
-                                                if (impl_->onError) impl_->onError(L"页面报告渲染错误");
-                                            }
-                                        }
-                                        return S_OK;
-                                    })
-                                    .Get(),
-                                &impl_->messageToken);
-
-                            webview->add_NavigationCompleted(
-                                Callback<ICoreWebView2NavigationCompletedEventHandler>(
-                                    [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
-                                        BOOL ok = FALSE;
-                                        args->get_IsSuccess(&ok);
-                                        if (!ok) {
-                                            COREWEBVIEW2_WEB_ERROR_STATUS status{};
-                                            args->get_WebErrorStatus(&status);
-                                            if (impl_->onError)
-                                                impl_->onError(L"页面加载失败，错误码 " + std::to_wstring(static_cast<int>(status)));
-                                        }
-                                        return S_OK;
-                                    }).Get(),
-                                nullptr);
-
-                            webview->Navigate(url.c_str());
-                            SetTimer(surface, kWatchdogTimer, 30000, nullptr);
-                            return S_OK;
-                        })
-                        .Get());
+                            })
+                            .Get());
+                } catch (const std::exception& e) {
+                    diag::Mark(L"ERROR", L"WebView2 环境回调异常: " + diag::FromUtf8(e.what()));
+                    if (generation == impl->generation && impl->onError) impl->onError(L"WebView2 环境初始化过程中出错");
+                } catch (...) {
+                    diag::Mark(L"ERROR", L"WebView2 环境回调未知异常");
+                }
                 return S_OK;
             })
             .Get());

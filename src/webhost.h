@@ -1,6 +1,7 @@
 #pragma once
 #include "common.h"
 #include <functional>
+#include <memory>
 #include <string>
 
 // 用 WebView2 + WebWallGL 把 Wallpaper Engine 的 scene / web 壁纸渲染到桌面图标后面。
@@ -29,8 +30,9 @@ public:
     // 首帧是否已经出来：没出来之前不显示窗口，也不算"已就位"。
     bool Ready() const;
 
-    struct Impl; // 实现细节，公开只为同文件里的窗口回调使用
+    struct Impl; // 实现细节，公开只为同文件里的窗口回调用
 
 private:
-    Impl* impl_{};
+    // 共享所有权：晚到的 WebView2 回调也持有一份，WebWallpaper 先被销毁时不会踩空。
+    std::shared_ptr<Impl> impl_;
 };

@@ -22,3 +22,7 @@
 
 # 本地探针/临时产物
 /webwallpaper-probe/
+
+# 本地 agent 指令覆盖（个人路径、临时约定，不进仓库）
+AGENTS.local.md
+CLAUDE.local.md

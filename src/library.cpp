@@ -342,16 +342,21 @@ bool ShowWorkshopLibrary(HWND owner, const std::vector<WorkshopItem>& items, Wor
     SetFocus(d.list_);
 
     MSG msg{};
-    while (!d.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    bool quitting = false;
+    while (!d.done) {
+        const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
+        if (got == 0) { quitting = true; break; }   // WM_QUIT：必须还给外层循环，否则进程变僵尸
+        if (got == -1) break;
         if (IsDialogMessageW(hwnd, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    EnableWindow(owner, TRUE);
+    if (IsWindow(owner)) EnableWindow(owner, TRUE);
     if (IsWindow(hwnd)) DestroyWindow(hwnd);
     Destroy(d);
 
+    if (quitting) PostQuitMessage(static_cast<int>(msg.wParam));
     if (d.accepted) selected = d.selected;
     return d.accepted;
 }

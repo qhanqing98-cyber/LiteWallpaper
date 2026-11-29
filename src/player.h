@@ -13,7 +13,7 @@
 
 class Player {
 public:
-    ~Player() { Shutdown(); }
+    ~Player() { try { Shutdown(); } catch (...) {} } // 析构里漏出异常会直接 terminate
     void Initialize(HWND surface, HWND receiver, unsigned generation);
     void LoadVideo(const std::wstring& path);
     void SetPlaying(bool play);

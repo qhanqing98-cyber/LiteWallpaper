@@ -1,4 +1,5 @@
 #include "player.h"
+#include "diag.h"
 #include "policy.h"
 #include <mfreadwrite.h>
 #include <d3d10.h>
@@ -190,29 +191,40 @@ HRESULT Player::RenderFrame() {
 }
 void Player::RenderLoop() {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    std::unique_lock lock(mutex_);
-    while (!stopping_) {
-        // 暂停时线程睡在条件变量上，不检查视频、不绘制、不轮询屏幕。
-        wake_.wait(lock, [this] { return stopping_ || playing_; });
-        if (stopping_) break;
-        ComPtr<IDXGIOutput> output = output_;
-        lock.unlock();
-        const auto before = std::chrono::steady_clock::now();
-        const HRESULT vblank = output->WaitForVBlank();
-        lock.lock();
-        if (stopping_) break;
-        // 驱动/显示器变化时，WaitForVBlank 可能立即返回；防止形成忙循环。
-        if (FAILED(vblank) || std::chrono::steady_clock::now() - before < std::chrono::milliseconds(1))
-            wake_.wait_for(lock, std::chrono::milliseconds(16), [this] { return stopping_ || !playing_; });
-        if (stopping_ || !playing_) continue;
-        HRESULT hr = RenderFrame();
-        if (FAILED(hr)) {
-            playing_ = false;
-            engine_->Pause();
-            PostMessageW(receiver_, WM_RENDER_ERROR, static_cast<WPARAM>(hr), generation_);
+    diag::SetStage(diag::RenderThread);
+    // 线程里漏出的异常会走 std::terminate：进程当场消失、托盘图标残留、日志一行没有。
+    // 所以整段包起来，异常降级成一次渲染错误上报。
+    try {
+        std::unique_lock lock(mutex_);
+        while (!stopping_) {
+            // 暂停时线程睡在条件变量上，不检查视频、不绘制、不轮询屏幕。
+            wake_.wait(lock, [this] { return stopping_ || playing_; });
+            if (stopping_) break;
+            ComPtr<IDXGIOutput> output = output_;
+            lock.unlock();
+            const auto before = std::chrono::steady_clock::now();
+            const HRESULT vblank = output ? output->WaitForVBlank() : E_FAIL;
+            lock.lock();
+            if (stopping_) break;
+            // 驱动/显示器变化时，WaitForVBlank 可能立即返回；防止形成忙循环。
+            if (FAILED(vblank) || std::chrono::steady_clock::now() - before < std::chrono::milliseconds(1))
+                wake_.wait_for(lock, std::chrono::milliseconds(16), [this] { return stopping_ || !playing_; });
+            if (stopping_ || !playing_) continue;
+            HRESULT hr = RenderFrame();
+            if (FAILED(hr)) {
+                playing_ = false;
+                if (engine_) engine_->Pause();
+                PostMessageW(receiver_, WM_RENDER_ERROR, static_cast<WPARAM>(hr), generation_);
+            }
         }
+        lock.unlock();
+    } catch (const std::exception& e) {
+        diag::Mark(L"ERROR", L"渲染线程异常: " + diag::FromUtf8(e.what()));
+        PostMessageW(receiver_, WM_RENDER_ERROR, static_cast<WPARAM>(E_UNEXPECTED), generation_);
+    } catch (...) {
+        diag::Mark(L"ERROR", L"渲染线程未知异常");
+        PostMessageW(receiver_, WM_RENDER_ERROR, static_cast<WPARAM>(E_UNEXPECTED), generation_);
     }
-    lock.unlock();
     if (SUCCEEDED(com)) CoUninitialize();
 }
 void Player::Shutdown() {
@@ -222,14 +234,27 @@ void Player::Shutdown() {
         playing_ = false;
     }
     wake_.notify_all();
-    if (renderThread_.joinable()) renderThread_.join();
-    if (engine_) engine_->Shutdown();
+    if (renderThread_.joinable()) {
+        try {
+            renderThread_.join();
+        } catch (const std::exception& e) {
+            diag::Mark(L"WARN", L"渲染线程收尾失败: " + diag::FromUtf8(e.what()));
+        }
+    }
+    try {
+        if (engine_) engine_->Shutdown();
+    } catch (...) {
+        diag::Mark(L"WARN", L"关闭 Media Engine 失败");
+    }
     engine_.Reset();
     notify_.Reset();
     manager_.Reset();
     swapChain_.Reset();
     output_.Reset();
-    if (context_) { context_->ClearState(); context_->Flush(); }
+    if (context_) {
+        context_->ClearState();
+        context_->Flush();
+    }
     context_.Reset();
     device_.Reset();
 }

@@ -5,6 +5,7 @@
 #include "settings.h"
 #include "webhost.h"
 #include "workshop.h"
+#include "diag.h"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -19,6 +20,7 @@ namespace Gdiplus { using std::min; using std::max; } // NOMINMAX 下 gdiplus �
 #include <sstream>
 #include <vector>
 #include <chrono>
+#include <mutex>
 
 namespace fs = std::filesystem;
 namespace {
@@ -128,10 +130,15 @@ Options ParseOptions() {
         throw HrError(E_INVALIDARG, "Options: --video <MP4> --preview --no-settings --start-paused --duration <seconds> --smoke-test");
     return o;
 }
+// WebView2 回调排队到 UI 线程处理的事件：error=true 表示渲染失败，需要回退到 Wallpaper Engine。
+struct WebEvent {
+    bool error{};
+    std::wstring text;
+};
 class App {
 public:
     explicit App(Options options) : options_(std::move(options)) {}
-    ~App() { Shutdown(); }
+    ~App() { try { Shutdown(); } catch (...) {} } // 析构函数里漏出异常会直接 terminate
     int Run(HINSTANCE instance);
 private:
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -155,6 +162,7 @@ private:
     void ShowSettings();
     void Command(UINT id);
     void TestTick();
+    void QueueWebEvent(bool error, const std::wstring& text);
     void Shutdown();
     Options options_;
     HINSTANCE instance_{};
@@ -163,7 +171,10 @@ private:
     DesktopHost desktop_;
     WebWallpaper web_;
     bool webMode_{};
+    WorkshopItem webItem_{}; // 回退到 Wallpaper Engine 时要用它重建壁纸信息
     std::wstring webKind_, webProject_, webTitle_;
+    std::mutex webEventMutex_;          // WebView2 回调与 UI 线程之间传递事件
+    std::vector<WebEvent> webEvents_;
     Player player_;
     PlaybackState state_;
     bool active_{}, shuttingDown_{}, choosing_{}, trayAdded_{}, mediaStarted_{};
@@ -348,13 +359,13 @@ void App::OpenWithWebWallpaper(const WorkshopItem& item) {
     const std::wstring root = project.parent_path().parent_path().wstring();
     auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(controller_, GWLP_HINSTANCE));
 
+    // WebView2 的回调可能来自它自己的线程，也不在 WindowProc 的保护范围内：这里只排队 +
+    // PostMessage 回 UI 线程，真正的重活（Report / 回退 / 存盘）留给 Handle 处理。
+    webItem_ = item;
     const bool started = web_.Play(
         instance, root, id,
-        [this, item](const std::wstring& error) {
-            Report(L"内置 WebGL 渲染失败：" + error + L"，已回退到 Wallpaper Engine。");
-            OpenWithWallpaperEngine(item);
-        },
-        [this](const std::wstring& message) { Log(L"WEB " + message); });
+        [this](const std::wstring& error) { QueueWebEvent(true, error); },
+        [this](const std::wstring& message) { QueueWebEvent(false, message); });
     if (!started) {
         OpenWithWallpaperEngine(item);
         return;
@@ -393,6 +404,7 @@ void App::OpenWithWallpaperEngine(const WorkshopItem& item) {
     // 让位：停掉自己的渲染，避免两层壁纸叠在一起。
     player_.Shutdown();
     desktop_.Destroy();
+    webMode_ = false;
     video_.clear();
     state_ = PlaybackState{};
     active_ = false;
@@ -609,15 +621,29 @@ LRESULT CALLBACK App::WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
     try { return self->Handle(msg, wp, lp); }
     catch (const std::exception&) {
-        self->state_.failed = true;
-        self->active_ = false;
-        self->player_.Shutdown();
-        self->desktop_.Show(false);
-        self->Report(L"操作失败，已停止播放。请重新选择视频。");
+        try {
+            self->state_.failed = true;
+            self->active_ = false;
+            self->player_.Shutdown();
+            self->desktop_.Show(false);
+            self->Report(L"操作失败，已停止播放。请重新选择视频。");
+        } catch (...) {
+            diag::Mark(L"ERROR", L"错误处理自身抛出异常");
+        }
+        return 0;
+    } catch (...) {
+        try {
+            self->state_.failed = true;
+            self->active_ = false;
+            self->Report(L"操作失败，已停止播放。请重新选择视频。");
+        } catch (...) {
+            diag::Mark(L"ERROR", L"错误处理自身抛出异常");
+        }
         return 0;
     }
 }
 LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
+    diag::SetStage(diag::MessageHandler);
     if (taskbarCreated_ && msg == taskbarCreated_) { Tray(true); RecoverDesktop(true); return 0; }
     LRESULT viewResult{};
     if (settings_.HandleMessage(msg, wp, lp, viewResult)) return viewResult;
@@ -626,6 +652,29 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SHOW_SETTINGS: ShowSettings(); return 0;
     case WM_COMMAND: Command(LOWORD(wp)); return 0;
     case WM_START: Start(); return 0;
+    case WM_WEB_EVENT: {
+        // 网页壁纸的异步结果统一在这里处理：本函数外有 try/catch，异常不会直接结束进程。
+        std::vector<WebEvent> events;
+        {
+            std::lock_guard lock(webEventMutex_);
+            events.swap(webEvents_);
+        }
+        for (const auto& event : events) {
+            if (!webMode_) { Log(L"WEB (已忽略，当前不在网页壁纸模式) " + event.text); continue; }
+            if (event.error) {
+                Report(L"内置 WebGL 渲染失败：" + event.text + L"，已回退到 Wallpaper Engine。");
+                web_.Stop();
+                webMode_ = false;
+                state_ = PlaybackState{};
+                active_ = false;
+                OpenWithWallpaperEngine(webItem_);
+            } else {
+                Log(L"WEB " + event.text);
+                if (event.text.find(L"\"ready\"") != std::wstring::npos) UpdatePlaybackState();
+            }
+        }
+        return 0;
+    }
     case WM_TRAY:
         if (LOWORD(lp) == WM_CONTEXTMENU) Menu();
         else if (LOWORD(lp) == NIN_SELECT || LOWORD(lp) == NIN_KEYSELECT) ShowSettings();
@@ -739,6 +788,7 @@ int App::Run(HINSTANCE instance) {
     directory_ = fs::path(local) / L"LiteWallpaper";
     CoTaskMemFree(local);
     fs::create_directories(directory_);
+    diag::LogDirectory() = directory_.wstring(); // 崩溃与 terminate 也写进同一个 engine.log
     if (!options_.noSettings)
         pauseCovered_ = GetPrivateProfileIntW(L"Playback", L"PauseWhenCovered", 1,
             (directory_ / L"settings.ini").c_str()) != 0;
@@ -785,6 +835,7 @@ int App::Run(HINSTANCE instance) {
     }
     SetTimer(controller_, TIMER_HEALTH, 5000, nullptr); // 只检查桌面宿主与状态，不驱动渲染。
     PostMessageW(controller_, WM_START, 0, 0);
+    diag::SetStage(diag::MessageLoop);
     MSG msg{};
     int result;
     while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
@@ -797,8 +848,24 @@ int App::Run(HINSTANCE instance) {
     if (bigIcon_) { DestroyIcon(bigIcon_); bigIcon_ = nullptr; }
     return result < 0 ? 1 : exitCode_;
 }
+void App::QueueWebEvent(bool error, const std::wstring& text) {
+    {
+        std::lock_guard lock(webEventMutex_);
+        if (webEvents_.size() >= 32) return; // 页面连续报错时丢掉多余的，别把界面拖垮
+        webEvents_.push_back(WebEvent{error, text});
+    }
+    if (controller_) PostMessageW(controller_, WM_WEB_EVENT, 0, 0);
+}
 void App::Shutdown() {
-    web_.Stop();
+    diag::SetStage(diag::Shutdown);
+    // web_.Stop() 会同步回调 WebView2 的 Close()，失败时不能让它把进程带走。
+    try {
+        web_.Stop();
+    } catch (const std::exception& e) {
+        diag::Mark(L"WARN", L"停止网页壁纸失败: " + diag::FromUtf8(e.what()));
+    } catch (...) {
+        diag::Mark(L"WARN", L"停止网页壁纸失败");
+    }
     if (shuttingDown_) return;
     shuttingDown_ = true;
     eventReceiver = nullptr;
@@ -823,6 +890,8 @@ void App::Shutdown() {
 }
 }
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    // 先装崩溃记录：之后任何异常（含无处捕获的 terminate）都会在 engine.log 留一行。
+    diag::InstallHandlers();
     HANDLE singleton = CreateMutexW(nullptr, FALSE, L"Local\\LiteWallpaper.v1");
     if (!singleton) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
