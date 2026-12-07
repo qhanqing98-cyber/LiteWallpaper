@@ -43,6 +43,10 @@ inline bool JsonTopLevelString(const std::wstring& json, const wchar_t* key, std
                 out.push_back(c);
             }
         }
+        // 未闭合的字符串：不能把已经读到的半截内容留给调用方。原实现直接 return false，
+        // 而 workshop.cpp 有几处忽略了返回值，于是"Cyberpunk"（原文 "Cyberpunk\nRain"）
+        // 这样的半截标题会被当成有效值显示出来（INVARIANTS C9）。
+        out.clear();
         return false;
     };
 

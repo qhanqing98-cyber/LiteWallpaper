@@ -21,7 +21,6 @@ public:
     bool Play(HINSTANCE instance, const std::wstring& workshopRoot, const std::wstring& projectId,
               ErrorHandler onError, MessageHandler onMessage = nullptr);
     void Stop();
-    bool Active() const;
     void Resize();
 
     // 全屏 / 锁屏 / 手动暂停时停掉渲染（省 GPU 与电量），恢复时接着画。

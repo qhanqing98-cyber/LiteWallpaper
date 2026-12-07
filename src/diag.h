@@ -1,6 +1,7 @@
 #pragma once
 // 崩溃可观测性：进程被异常打断时，这是唯一还能留下痕迹的通道。
 // 只依赖 Win32 与标准库，不持有任何 App 状态，可在任意线程调用，写同一个 engine.log。
+#include "text.h"
 #include <windows.h>
 #include <shlobj.h>
 #include <atomic>
@@ -34,19 +35,6 @@ inline std::wstring& LogDirectory() {
     return directory;
 }
 
-inline std::string Utf8(const std::wstring& input) {
-    const int n = WideCharToMultiByte(CP_UTF8, 0, input.data(), static_cast<int>(input.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(static_cast<size_t>(n > 0 ? n : 0), '\0');
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, input.data(), static_cast<int>(input.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
-inline std::wstring FromUtf8(const std::string& input) {
-    const int n = MultiByteToWideChar(CP_UTF8, 0, input.data(), static_cast<int>(input.size()), nullptr, 0);
-    std::wstring out(static_cast<size_t>(n > 0 ? n : 0), L'\0');
-    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, input.data(), static_cast<int>(input.size()), out.data(), n);
-    return out;
-}
-
 // 崩溃路径上只能做最小动作：不抛异常、不解引用任何对象、写完立即 flush。
 inline void Append(const std::wstring& line) {
     std::wstring directory = LogDirectory();
@@ -68,7 +56,7 @@ inline void Append(const std::wstring& line) {
     char stamp[64]{};
     sprintf_s(stamp, "%04u-%02u-%02u %02u:%02u:%02u ", now.wYear, now.wMonth, now.wDay,
               now.wHour, now.wMinute, now.wSecond);
-    out << stamp << Utf8(line) << '\n';
+    out << stamp << text::Utf8(line) << '\n';
     out.flush();
 }
 
@@ -93,7 +81,7 @@ inline LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
     }
     wchar_t line[512]{};
     swprintf_s(line, L"CRASH code=0x%08X address=%p module=%s stage=%s", static_cast<unsigned>(code), address,
-               module[0] ? module : L"(未知)", FromUtf8(StageName()).c_str());
+               module[0] ? module : L"(未知)", text::FromUtf8(StageName()).c_str());
     Append(line);
     return EXCEPTION_EXECUTE_HANDLER; // 记录完就让进程正常终止，后续交给 Windows 错误报告
 }
@@ -101,12 +89,12 @@ inline LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
 inline void TerminateHandler() {
     // 先落盘保底信息：在 MSVC 上，异常还在飞行时就 rethrow_exception 可能直接 fail-fast，
     // 所以"是哪一类问题、卡在哪个阶段"必须写到前面。
-    Append(L"TERMINATE 未捕获的 C++ 异常 stage=" + FromUtf8(StageName()));
+    Append(L"TERMINATE 未捕获的 C++ 异常 stage=" + text::FromUtf8(StageName()));
     if (std::exception_ptr pending = std::current_exception(); pending) {
         try {
             std::rethrow_exception(pending);
         } catch (const std::exception& e) {
-            Append(L"TERMINATE 异常内容: " + FromUtf8(e.what()));
+            Append(L"TERMINATE 异常内容: " + text::FromUtf8(e.what()));
         } catch (...) {
             Append(L"TERMINATE 异常内容: 非标准异常");
         }

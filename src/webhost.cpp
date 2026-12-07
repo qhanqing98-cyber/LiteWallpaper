@@ -1,5 +1,7 @@
 #include "webhost.h"
 #include "diag.h"
+#include "text.h"
+#include "worker.h"
 #include <WebView2.h>
 #include <WebView2EnvironmentOptions.h>
 #include <wrl/event.h>
@@ -18,48 +20,6 @@ namespace {
 constexpr const wchar_t* kClassName = L"LiteWallpaper.WebSurface";
 constexpr const wchar_t* kAppHost = L"app.local";
 constexpr const wchar_t* kWallpaperHost = L"wallpaper.local";
-
-struct WorkerSearch {
-    HWND worker{};
-    DWORD explorer{};
-};
-
-BOOL CALLBACK FindWorkerProc(HWND top, LPARAM data) {
-    auto& found = *reinterpret_cast<WorkerSearch*>(data);
-    if (!FindWindowExW(top, nullptr, L"SHELLDLL_DefView", nullptr)) return TRUE;
-    HWND next = top;
-    while ((next = FindWindowExW(nullptr, next, L"WorkerW", nullptr))) {
-        DWORD pid{};
-        GetWindowThreadProcessId(next, &pid);
-        if (pid == found.explorer && !FindWindowExW(next, nullptr, L"SHELLDLL_DefView", nullptr)) {
-            found.worker = next;
-            return FALSE;
-        }
-    }
-    return TRUE;
-}
-
-HWND FindWallpaperWorker() {
-    HWND progman = FindWindowW(L"Progman", nullptr);
-    if (!progman) return nullptr;
-
-    WorkerSearch search;
-    GetWindowThreadProcessId(progman, &search.explorer);
-    EnumWindows(FindWorkerProc, reinterpret_cast<LPARAM>(&search));
-    if (search.worker) return search.worker; // 已有现成的就复用，别再让 Explorer 新建
-
-    // 0x052C 会让 Explorer 生成一个图标后面的 WorkerW；每发一次就多一个窗口，所以每个进程只发一次。
-    static bool triggered = false;
-    if (!triggered) {
-        DWORD_PTR ignored{};
-        SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, &ignored);
-        triggered = true;
-    }
-    search.worker = nullptr;
-    GetWindowThreadProcessId(progman, &search.explorer);
-    EnumWindows(FindWorkerProc, reinterpret_cast<LPARAM>(&search));
-    return search.worker;
-}
 
 RECT PrimaryBounds() {
     MONITORINFO info{sizeof(info)};
@@ -112,7 +72,7 @@ LRESULT CALLBACK SurfaceProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
 } // namespace
 
 struct WebWallpaper::Impl {
-    HWND surface{}, worker{};
+    HWND surface{};
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
     EventRegistrationToken messageToken{};
@@ -206,10 +166,6 @@ WebWallpaper::~WebWallpaper() {
     impl_.reset();
 }
 
-bool WebWallpaper::Active() const {
-    return impl_ && impl_->controller;
-}
-
 bool WebWallpaper::Ready() const {
     return impl_ && impl_->shown;
 }
@@ -260,7 +216,6 @@ void WebWallpaper::Stop() {
         DestroyWindow(impl_->surface);
     }
     impl_->surface = nullptr;
-    impl_->worker = nullptr;
     impl_->shown = false;
 }
 
@@ -287,9 +242,8 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
         registered = true;
     }
 
-    const HWND worker = FindWallpaperWorker();
+    const HWND worker = worker::FindForDesktop();
     if (!worker) return false;
-    impl->worker = worker;
 
     const RECT screen = PrimaryBounds();
     impl->surface = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, kClassName, L"LiteWallpaper.Web",
@@ -297,7 +251,6 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
                                     screen.right - screen.left, screen.bottom - screen.top, worker, nullptr,
                                     instance, nullptr);
     if (!impl->surface) {
-        impl->worker = nullptr;
         return false;
     }
 
@@ -414,7 +367,7 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
                                     webview->Navigate(url.c_str());
                                     if (impl->surface) SetTimer(impl->surface, kWatchdogTimer, 30000, nullptr);
                                 } catch (const std::exception& e) {
-                                    diag::Mark(L"ERROR", L"WebView2 控制器回调异常: " + diag::FromUtf8(e.what()));
+                                    diag::Mark(L"ERROR", L"WebView2 控制器回调异常: " + text::FromUtf8(e.what()));
                                     if (generation == impl->generation && impl->onError)
                                         impl->onError(L"WebView2 初始化过程中出错");
                                 } catch (...) {
@@ -424,7 +377,7 @@ bool WebWallpaper::Play(HINSTANCE instance, const std::wstring& workshopRoot, co
                             })
                             .Get());
                 } catch (const std::exception& e) {
-                    diag::Mark(L"ERROR", L"WebView2 环境回调异常: " + diag::FromUtf8(e.what()));
+                    diag::Mark(L"ERROR", L"WebView2 环境回调异常: " + text::FromUtf8(e.what()));
                     if (generation == impl->generation && impl->onError) impl->onError(L"WebView2 环境初始化过程中出错");
                 } catch (...) {
                     diag::Mark(L"ERROR", L"WebView2 环境回调未知异常");

@@ -3,6 +3,8 @@
 #include "player.h"
 #include "policy.h"
 #include "settings.h"
+#include "statefile.h"
+#include "text.h"
 #include "webhost.h"
 #include "workshop.h"
 #include "diag.h"
@@ -27,18 +29,8 @@ namespace {
 constexpr UINT_PTR TIMER_STATE = 1, TIMER_HEALTH = 2, TIMER_TEST = 3, TIMER_LOAD = 4;
 std::atomic<HWND> eventReceiver{};
 std::atomic<bool> eventPending{};
-std::string Utf8(const std::wstring& input) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, input.data(), static_cast<int>(input.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, input.data(), static_cast<int>(input.size()), out.data(), n, nullptr, nullptr);
-    return out;
-}
-std::wstring FromUtf8(const std::string& input) {
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), nullptr, 0);
-    std::wstring out(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), out.data(), n);
-    return out;
-}
+using text::FromUtf8;
+using text::Utf8;
 void CALLBACK WindowEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG object, LONG, DWORD, DWORD) {
     if (event == EVENT_OBJECT_LOCATIONCHANGE && (object != OBJID_WINDOW || hwnd != GetForegroundWindow())) return;
     if (event >= EVENT_OBJECT_CREATE && object != OBJID_WINDOW) return;
@@ -152,6 +144,10 @@ private:
     void Notify(const std::wstring& message);
     void LoadVideo(const std::wstring& path);
     void UpdatePlaybackState();
+    // 只重置"这张壁纸"相关的字段，保留系统原因（锁屏/息屏/睡眠）和用户的
+    // 手动暂停。整块 state_ = PlaybackState{} 会把 --start-paused 和锁屏状态一起
+    // 抹掉（INVARIANTS C4）。
+    void ResetWallpaperState();
     void RecoverDesktop(bool force);
     void Tray(bool add);
     void Menu();
@@ -372,6 +368,10 @@ void App::OpenWithWebWallpaper(const WorkshopItem& item) {
     }
 
     // 让位：停掉自己的 D3D11 画面，避免两层壁纸叠在一起。
+    // 必须先让旧播放器的事件失效：Media Engine 在 Shutdown 期间可能仍投递
+    // WM_MEDIA/WM_RENDER_ERROR，它们的 lp 还是旧 generation_，若不自增就会被
+    // 当成"当前视频出错"，把刚启动的场景壁纸打成 failed 并暂停（INVARIANTS C3）。
+    ++generation_;
     player_.Shutdown();
     desktop_.Show(false);
     desktop_.Destroy();
@@ -380,7 +380,7 @@ void App::OpenWithWebWallpaper(const WorkshopItem& item) {
     webProject_ = item.project;
     webTitle_ = item.title;
     video_ = (item.kind == WorkshopKind::Web ? L"网页壁纸：" : L"场景壁纸：") + item.title; // 设置窗口里显示用
-    state_ = PlaybackState{};
+    ResetWallpaperState();
     state_.loaded = true;
     active_ = false;
     SavePath(); // 记住这张壁纸，重启后自动恢复
@@ -402,11 +402,12 @@ void App::OpenWithWallpaperEngine(const WorkshopItem& item) {
         return;
     }
     // 让位：停掉自己的渲染，避免两层壁纸叠在一起。
+    ++generation_; // 同上：让旧播放器的迟到事件失效
     player_.Shutdown();
     desktop_.Destroy();
     webMode_ = false;
     video_.clear();
-    state_ = PlaybackState{};
+    ResetWallpaperState();
     active_ = false;
     Log(L"Delegated to Wallpaper Engine: " + item.project);
     Notify(L"已交给 Wallpaper Engine 渲染：" + item.title);
@@ -425,18 +426,14 @@ void App::Notify(const std::wstring& message) {
 }
 void App::SavePath() {
     if (options_.noSettings) return;
+    const std::string bytes = FormatSavedWallpaper(webMode_ ? webKind_ : L"video",
+                                                   webMode_ ? webProject_ : video_,
+                                                   webMode_ ? webTitle_ : L"");
     const auto temp = directory_ / L"video.tmp";
     const auto target = directory_ / L"video.txt";
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (webMode_) {
-            // scene / web：记住类型、工程路径和标题，重启后能直接恢复。
-            out << "kind=" << Utf8(webKind_) << "\n"
-                << "path=" << Utf8(webProject_) << "\n"
-                << "title=" << Utf8(webTitle_) << "\n";
-        } else {
-            out << "kind=video\n" << "path=" << Utf8(video_) << "\n";
-        }
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         out.flush();
         if (!out) {
             Report(L"壁纸已显示，但无法保存上次使用的壁纸。");
@@ -450,42 +447,27 @@ void App::SavePath() {
     }
     {
         std::ofstream direct(target, std::ios::binary | std::ios::trunc);
-        if (webMode_) {
-            direct << "kind=" << Utf8(webKind_) << "\n" << "path=" << Utf8(webProject_) << "\n"
-                   << "title=" << Utf8(webTitle_) << "\n";
-        } else {
-            direct << "kind=video\n" << "path=" << Utf8(video_) << "\n";
-        }
+        direct.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         direct.flush();
         if (direct) { std::error_code ignored; fs::remove(temp, ignored); return; }
     }
     Log(L"WARN 无法保存上次使用的壁纸（文件被占用）");
 }
 void App::RestoreWallpaper(const std::string& bytes) {
-    if (bytes.rfind("kind=", 0) != 0) { // 旧格式：只有一行视频路径
-        const auto legacy = FromUtf8(bytes);
-        if (!legacy.empty()) LoadVideo(legacy);
-        return;
-    }
-    std::wstring kind, path, title;
-    std::istringstream stream(bytes);
-    std::string line;
-    while (std::getline(stream, line)) {
-        if (line.rfind("kind=", 0) == 0) kind = FromUtf8(line.substr(5));
-        else if (line.rfind("path=", 0) == 0) path = FromUtf8(line.substr(5));
-        else if (line.rfind("title=", 0) == 0) title = FromUtf8(line.substr(6));
-    }
-    if (kind == L"scene" || kind == L"web") {
+    // 解析是纯函数（src/statefile.h），畸形文件、旧格式、CRLF 都有属性测试兜着。
+    const SavedWallpaper saved = ParseSavedWallpaper(bytes);
+    if (saved.path.empty()) return; // 没记住、或文件被改坏了：安静地不动
+    if (saved.scene()) {
         std::error_code ec;
-        if (path.empty() || !fs::is_regular_file(path, ec)) return; // 壁纸被删了就安静地不动
+        if (!fs::is_regular_file(saved.path, ec)) return; // 壁纸被删了就安静地不动
         WorkshopItem item;
-        item.kind = kind == L"web" ? WorkshopKind::Web : WorkshopKind::Scene;
-        item.project = path;
-        item.title = title.empty() ? fs::path(path).parent_path().filename().wstring() : title;
+        item.kind = saved.kind == L"web" ? WorkshopKind::Web : WorkshopKind::Scene;
+        item.project = saved.path;
+        item.title = saved.title.empty() ? fs::path(saved.path).parent_path().filename().wstring() : saved.title;
         OpenWithWebWallpaper(item);
         return;
     }
-    if (!path.empty()) LoadVideo(path);
+    LoadVideo(saved.path);
 }
 
 void App::SavePreferences() {
@@ -493,6 +475,11 @@ void App::SavePreferences() {
     const auto file = directory_ / L"settings.ini";
     if (!WritePrivateProfileStringW(L"Playback", L"PauseWhenCovered", pauseCovered_ ? L"1" : L"0", file.c_str()))
         Report(L"开关已生效，但无法保存设置。请检查设置目录的写入权限。");
+}
+void App::ResetWallpaperState() {
+    // 实现是 policy.h 里的纯函数，有属性测试（I6）守着：只清壁纸相关字段，
+    // 保留手动暂停 / 锁屏 / 息屏 / 睡眠这些与壁纸无关的外部原因。
+    state_ = ::ResetWallpaperState(state_);
 }
 void App::LoadVideo(const std::wstring& path) {
     web_.Stop();   // 换回视频时收掉 WebView2 壁纸
@@ -502,7 +489,7 @@ void App::LoadVideo(const std::wstring& path) {
     player_.Shutdown();
     active_ = false;
     desktop_.Show(false);
-    state_.loaded = state_.failed = false;
+    ResetWallpaperState(); // 只清壁纸相关字段，保留手动暂停/锁屏/息屏
     lastError_.clear();
     video_ = path;
     recoveryAttempts_ = 0;
@@ -590,6 +577,18 @@ void App::TestTick() {
     if (elapsed >= std::chrono::seconds(options_.duration)) {
         if (options_.smoke && player_.Frames() <= pauseFrames_ + 5) { exitCode_ = 4; Log(L"FAIL: playback did not resume"); }
         if (options_.smoke) Log(exitCode_ ? L"SMOKE FAIL" : L"SMOKE PASS: render / pause / resume");
+        // 分项耗时：回答"帧率上不去卡在哪一步"，而不是靠外部 CPU 采样猜。
+        const auto p = player_.SnapshotProfile();
+        const auto perTick = [&](double total) { return p.ticks ? total / static_cast<double>(p.ticks) : 0.0; };
+        wchar_t line[320]{};
+        swprintf_s(line,
+            L"PROFILE ticks=%llu skipped=%llu noFrame=%llu transfers=%llu occluded=%llu frames=%llu "
+            L"vblank_us=%.0f tick_us=%.1f transfer_us=%.1f present_us=%.1f",
+            static_cast<unsigned long long>(p.ticks), static_cast<unsigned long long>(p.skipped),
+            static_cast<unsigned long long>(p.noFrame), static_cast<unsigned long long>(p.transfers),
+            static_cast<unsigned long long>(p.occluded), static_cast<unsigned long long>(player_.Frames()),
+            perTick(p.vblankUs), perTick(p.tickUs), perTick(p.transferUs), perTick(p.presentUs));
+        Log(line);
         PostMessageW(controller_, WM_CLOSE, 0, 0);
     }
 }
@@ -660,12 +659,18 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             events.swap(webEvents_);
         }
         for (const auto& event : events) {
-            if (!webMode_) { Log(L"WEB (已忽略，当前不在网页壁纸模式) " + event.text); continue; }
+            if (!webMode_) {
+                // 不在网页壁纸模式时收到的事件：记录下来，并确保失败的那次会话真的收掉了。
+                // 只记日志不 Stop，会让失败的 WebView2 surface 一直挂着（INVARIANTS C6）。
+                Log(L"WEB (已忽略，当前不在网页壁纸模式) " + event.text);
+                if (event.error) web_.Stop();
+                continue;
+            }
             if (event.error) {
                 Report(L"内置 WebGL 渲染失败：" + event.text + L"，已回退到 Wallpaper Engine。");
                 web_.Stop();
                 webMode_ = false;
-                state_ = PlaybackState{};
+                ResetWallpaperState();
                 active_ = false;
                 OpenWithWallpaperEngine(webItem_);
             } else {
@@ -789,9 +794,14 @@ int App::Run(HINSTANCE instance) {
     CoTaskMemFree(local);
     fs::create_directories(directory_);
     diag::LogDirectory() = directory_.wstring(); // 崩溃与 terminate 也写进同一个 engine.log
-    if (!options_.noSettings)
-        pauseCovered_ = GetPrivateProfileIntW(L"Playback", L"PauseWhenCovered", 1,
-            (directory_ / L"settings.ini").c_str()) != 0;
+    if (!options_.noSettings) {
+        // GetPrivateProfileIntW 对非数字值（被改坏的 ini）返回 0 而不是默认值，
+        // 那会静默关掉"全屏时暂停"（INVARIANTS C11）。先读成字符串，只认 "0"/"1"。
+        wchar_t raw[16]{};
+        const auto file = (directory_ / L"settings.ini").wstring();
+        GetPrivateProfileStringW(L"Playback", L"PauseWhenCovered", L"1", raw, 16, file.c_str());
+        pauseCovered_ = !(raw[0] == L'0' && raw[1] == L'\0');
+    }
     Log(L"START preview=" + std::to_wstring(options_.preview));
     Check(MFStartup(MF_VERSION), "Start Media Foundation");
     mediaStarted_ = true;
@@ -862,7 +872,7 @@ void App::Shutdown() {
     try {
         web_.Stop();
     } catch (const std::exception& e) {
-        diag::Mark(L"WARN", L"停止网页壁纸失败: " + diag::FromUtf8(e.what()));
+        diag::Mark(L"WARN", L"停止网页壁纸失败: " + text::FromUtf8(e.what()));
     } catch (...) {
         diag::Mark(L"WARN", L"停止网页壁纸失败");
     }

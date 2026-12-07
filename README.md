@@ -149,9 +149,26 @@ flowchart LR
 ## 测试与性能
 
 ```powershell
-ctest --test-dir build -C Release              # 单元测试（播放策略 + 裁剪计算）
+ctest --test-dir build -C Release              # 单元测试（播放策略 + 裁剪 + 工坊解析 + 属性测试）
 scripts\measure.ps1 -Video test.mp4 -Seconds 60  # 冒烟 + CPU/内存采样
+scripts\bench.ps1 -Seconds 20 -Repeat 5          # 每帧 CPU 成本（us/frame）
+scripts\bench_ab.ps1 -A a.exe -B b.exe -Rounds 6 # 交错 A/B 对比两个构建
 ```
+
+`ctest` 里有三个测试：`policy_and_crop`（播放策略与居中裁剪）、`workshop_parse`
+（工坊 `project.json` 与 `libraryfolders.vdf` 解析）、`properties`（属性测试：
+把历史上修过的每个 bug 变成随机化的性质断言，失败时会收缩到最小反例并打印出来）。
+
+性能改动请给 `bench.ps1` 的 `us_per_frame` 数字，并注意它的测量下限：
+`TotalProcessorTime` 的时钟粒度约 15.6 ms，一次 20 秒运行总共约 0.3 s CPU，
+单次测量的量化误差约 **±40 µs/帧**。单跑一次说明不了问题，要用 `bench_ab.ps1`
+交错跑多轮取中位数。
+
+渲染路径的分项耗时会在限时测试结束时写一行 `PROFILE` 到 `engine.log`
+（`vblank_us` / `tick_us` / `transfer_us` / `present_us`、跳过的 tick 数、上屏帧数），
+用来回答"帧率上不去卡在哪一步"，而不是靠外部 CPU 采样猜。
+
+隐式不变量清单、形式化陈述与已修反例见 [隐式不变量](docs/INVARIANTS.md)。
 
 现存的 `build/desktop-30fps.csv` 记录约 **91 秒、18 个样本**：CPU 平均约 **0.69%**（按整机逻辑处理器数归一化），私有内存峰值约 **124.08 MB**。这是添加设置窗口之前、Intel Arc Graphics 上的一段 1080p 30fps 自有测试视频记录，不能当作当前版本的 30 分钟稳定性或耗电结论。
 

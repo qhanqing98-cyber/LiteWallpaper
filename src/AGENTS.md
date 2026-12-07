@@ -11,7 +11,11 @@
 | `desktop.cpp` | 挂到 Explorer 的 `WorkerW`、主屏覆盖检测、预览窗口 |
 | `workshop.cpp` + `workshop_parse.h` | 扫描工坊目录、读 `project.json`（顶层字段解析） |
 | `library.cpp` | 工坊壁纸选择对话框 |
-| `policy.h` | 与 Windows 无关的纯逻辑：`ShouldPlay`、`CenterCrop` |
+| `policy.h` | 与 Windows 无关的纯逻辑：`ShouldPlay`、`CenterCrop`、`ResetWallpaperState` |
+| `statefile.h` | `video.txt` 的行格式：`ParseSavedWallpaper` / `FormatSavedWallpaper`（兼容旧格式） |
+| `worker.h` | 唯一的 WorkerW 查找实现（desktop 与 webhost 共用，不再各抄一份） |
+| `worker_gate.h` | 0x052C 闸门：每个 Explorer 实例最多触发一次 |
+| `text.h` | 宽字符 ↔ UTF-8（唯一实现，替代原先 main.cpp 与 diag.h 两份） |
 | `diag.h` | 崩溃可观测性：`CRASH`/`TERMINATE` 写进 `engine.log`（`diag::SetStage`/`diag::Mark`） |
 | `common.h` | 错误类型、`WM_APP` 起的自定义消息 |
 

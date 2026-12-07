@@ -37,7 +37,7 @@ private:
     HFONT bodyFont_{}, titleFont_{}, statusFont_{};
     HBRUSH background_{}, fieldBrush_{};
     UINT dpi_{96};
-    bool dark_{}, emptyState_{true};
+    bool emptyState_{true};
     DotState dotState_{DotState::Idle};
     struct Palette {
         COLORREF background, field, ink, muted, accent, error, amber;

@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include "worker.h"
 #include <dwmapi.h>
 #include <cwchar>
 
@@ -9,21 +10,6 @@ LRESULT CALLBACK WallpaperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_ERASEBKGND) return 1;
     if (msg == WM_CLOSE) { ShowWindow(hwnd, SW_HIDE); return 0; }
     return DefWindowProcW(hwnd, msg, wp, lp);
-}
-struct WorkerSearch { HWND worker{}; DWORD explorer{}; };
-BOOL CALLBACK FindWorker(HWND top, LPARAM data) {
-    auto& found = *reinterpret_cast<WorkerSearch*>(data);
-    if (!FindWindowExW(top, nullptr, L"SHELLDLL_DefView", nullptr)) return TRUE;
-    HWND next = top;
-    while ((next = FindWindowExW(nullptr, next, L"WorkerW", nullptr))) {
-        DWORD pid{};
-        GetWindowThreadProcessId(next, &pid);
-        if (pid == found.explorer && !FindWindowExW(next, nullptr, L"SHELLDLL_DefView", nullptr)) {
-            found.worker = next;
-            return FALSE;
-        }
-    }
-    return TRUE;
 }
 }
 RECT PrimaryBounds() {
@@ -50,26 +36,11 @@ bool DesktopHost::CreatePreview(HINSTANCE instance) {
 bool DesktopHost::AttachToDesktop(HINSTANCE instance) {
     if (Healthy()) { Resize(); return true; }
     Destroy();
-    HWND progman = FindWindowW(L"Progman", nullptr);
-    if (!progman) return false;
-    // Explorer 的内部消息，要求生成图标后面的 WorkerW。必须使用超时调用。
-    WorkerSearch search;
-    GetWindowThreadProcessId(progman, &search.explorer);
-    EnumWindows(FindWorker, reinterpret_cast<LPARAM>(&search));
-    if (!search.worker) {
-        // 只有找不到现成的 WorkerW 才触发 Explorer 创建；每次调用都发会不断新增窗口。
-        static bool triggered = false;
-        if (!triggered) {
-            DWORD_PTR ignored{};
-            SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, 1000, &ignored);
-            triggered = true;
-        }
-        search.worker = nullptr;
-        GetWindowThreadProcessId(progman, &search.explorer);
-        EnumWindows(FindWorker, reinterpret_cast<LPARAM>(&search));
-    }
-    if (!search.worker) return false;
-    worker_ = search.worker;
+    // WorkerW 的查找与 0x052C 闸门统一在 worker.h：desktop 与 webhost 共用一份，
+    // 不再各自持有一个 static bool（PITFALLS #3 的原始修法就是这么漏的）。
+    const HWND found = worker::FindForDesktop();
+    if (!found) return false;
+    worker_ = found;
     WNDCLASSW wc{};
     wc.lpfnWndProc = WallpaperProc;
     wc.hInstance = instance;

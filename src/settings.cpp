@@ -113,7 +113,7 @@ void SettingsView::Layout() {
     auto place = [&](HWND child, int x, int y, int w, int h) { MoveWindow(child, margin + px(x), px(y), w, px(h), TRUE); };
     place(heading_, 0, 26, width, 44);
     place(subtitle_, 0, 76, width, 24);
-    place(dot_, 0, 131, 14, 14);
+    place(dot_, 0, 131, px(14), 14); // 宽度也是像素值，必须一起缩放（INVARIANTS C7）
     place(status_, 20, 123, width - px(20), 30);
     place(detail_, 0, 162, width, 44);
     place(progress_, 0, 210, width, 6);
@@ -210,7 +210,6 @@ void SettingsView::Update(const SettingsModel& m) {
 }
 void SettingsView::FocusPrimary() const { if (choose_) SetFocus(choose_); }
 void SettingsView::ApplyTheme(bool dark) {
-    dark_ = dark;
     const Theme t = dark ? DarkPalette : LightPalette;
     palette_ = {t.background, t.field, t.ink, t.muted, t.accent, t.error, t.amber};
     if (background_) DeleteObject(background_);

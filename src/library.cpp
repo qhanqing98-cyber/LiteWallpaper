@@ -33,8 +33,8 @@ struct Dialog {
     UINT dpi{96};
     int itemHeight{};
     int thumbWidth{}, thumbHeight{};
-    HFONT bodyFont{}, smallFont{}, titleFont{};
-    HBRUSH background{}, field{};
+    HFONT bodyFont{}, smallFont{};
+    HBRUSH background{};
     Palette palette{};
     bool done{}, accepted{};
     WorkshopItem selected;
@@ -203,7 +203,6 @@ void Build(Dialog& d) {
     if (!d.dpi) d.dpi = 96;
     d.palette = SystemUsesLightTheme() ? kLight : kDark;
     d.background = CreateSolidBrush(d.palette.background);
-    d.field = CreateSolidBrush(d.palette.field);
     d.thumbWidth = Px(d.dpi, 128);
     d.thumbHeight = Px(d.dpi, 72);
     d.itemHeight = d.thumbHeight + Px(d.dpi, 20);
@@ -211,8 +210,6 @@ void Build(Dialog& d) {
     d.bodyFont = CreateFontW(-MulDiv(10, d.dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
     d.smallFont = CreateFontW(-MulDiv(9, d.dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-    d.titleFont = CreateFontW(-MulDiv(13, d.dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
 
     d.hint_ = CreateChild(d, L"STATIC", L"从壁纸引擎创意工坊选壁纸：视频自己播放，场景 / 网页交给 Wallpaper Engine", SS_LEFT, 0);
@@ -242,12 +239,11 @@ void Destroy(Dialog& d) {
     for (HBITMAP bitmap : d.thumbs)
         if (bitmap) DeleteObject(bitmap);
     d.thumbs.clear();
-    for (HFONT font : {d.bodyFont, d.smallFont, d.titleFont})
+    for (HFONT font : {d.bodyFont, d.smallFont})
         if (font) DeleteObject(font);
     if (d.background) DeleteObject(d.background);
-    if (d.field) DeleteObject(d.field);
-    d.bodyFont = d.smallFont = d.titleFont = nullptr;
-    d.background = d.field = nullptr;
+    d.bodyFont = d.smallFont = nullptr;
+    d.background = nullptr;
 }
 
 LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {

@@ -1,5 +1,6 @@
 #include "player.h"
 #include "diag.h"
+#include "text.h"
 #include "policy.h"
 #include <mfreadwrite.h>
 #include <d3d10.h>
@@ -52,6 +53,14 @@ void Player::Initialize(HWND surface, HWND receiver, unsigned generation) {
     frames_ = 0;
     firstPosted_ = false;
     stopping_ = playing_ = false;
+    backBuffer_.Reset();
+    crop_ = Crop{};
+    cropValid_ = false;
+    lastVideoAspect_ = 0;
+    // Profile 的字段是 atomic，不能整体赋值；逐个清零。
+    for (auto* counter : {&prof_.tickUs, &prof_.transferUs, &prof_.presentUs, &prof_.vblankUs,
+                          &prof_.noFrame, &prof_.ticks, &prof_.skipped, &prof_.transfers, &prof_.occluded})
+        counter->store(0, std::memory_order_relaxed);
     ComPtr<IDXGIFactory1> factory;
     Check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Create DXGI factory");
     ComPtr<IDXGIAdapter1> selected;
@@ -90,9 +99,13 @@ void Player::Initialize(HWND surface, HWND receiver, unsigned generation) {
     GetClientRect(surface_, &bounds);
     width_ = static_cast<UINT>(bounds.right);
     height_ = static_cast<UINT>(bounds.bottom);
+    // 窗口可能还没布局完（宽或高为 0）：交换链尺寸必须非零，先退到 1x1，
+    // 首帧渲染时会按真实客户区 ResizeBuffers 一次。
+    const UINT swapWidth = width_ ? width_ : 1;
+    const UINT swapHeight = height_ ? height_ : 1;
     DXGI_SWAP_CHAIN_DESC1 swap{};
-    swap.Width = width_;
-    swap.Height = height_;
+    swap.Width = swapWidth;
+    swap.Height = swapHeight;
     swap.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     swap.SampleDesc.Count = 1;
     swap.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -156,38 +169,80 @@ HRESULT Player::MediaError() {
 }
 HRESULT Player::RenderFrame() {
     LONGLONG timestamp{};
+    const auto tickStart = std::chrono::steady_clock::now();
     HRESULT hr = engine_->OnVideoStreamTick(&timestamp);
-    if (hr != S_OK) return hr; // 没有新帧，就不提交重复画面。
+    prof_.tickUs += static_cast<uint64_t>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tickStart).count());
+    if (hr != S_OK) { prof_.noFrame.fetch_add(1, std::memory_order_relaxed); return hr; } // 没有新帧，就不提交重复画面。
     RECT dest{};
     if (!GetClientRect(surface_, &dest)) return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
     if (dest.right <= 0 || dest.bottom <= 0) return S_FALSE;
     if (width_ != static_cast<UINT>(dest.right) || height_ != static_cast<UINT>(dest.bottom)) {
+        // ResizeBuffers 要求所有对后缓冲的引用都已释放，所以必须先松手再改尺寸。
+        ReleaseBackBuffer();
         hr = swapChain_->ResizeBuffers(0, dest.right, dest.bottom, DXGI_FORMAT_UNKNOWN, 0);
         if (FAILED(hr)) return hr;
         width_ = dest.right;
         height_ = dest.bottom;
+        cropValid_ = false; // 窗口尺寸变了，裁剪要重算
     }
-    DWORD x{}, y{};
-    engine_->GetVideoAspectRatio(&x, &y);
-    if (!x || !y) engine_->GetNativeVideoSize(&x, &y);
-    const auto crop = CenterCrop(y ? static_cast<double>(x) / y : 1.0,
-                                 static_cast<double>(width_) / height_);
-    MFVideoNormalizedRect source{crop.left, crop.top, crop.right, crop.bottom};
-    MFARGB border{0, 0, 0, 255};
-    ComPtr<ID3D11Texture2D> buffer;
-    hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&buffer));
-    if (FAILED(hr)) return hr;
-    hr = engine_->TransferVideoFrame(buffer.Get(), &source, &dest, &border);
+    // 后缓冲只在尺寸变化或首次渲染时取一次：GetBuffer 是 COM 往返，每帧都做等于
+    // 每帧多一次引用计数与查询接口。
+    if (!backBuffer_) {
+        hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer_));
+        if (FAILED(hr)) return hr;
+    }
+    // 宽高比只有换视频时才变：缓存起来，别每帧两次 Media Engine 调用。
+    if (lastVideoAspect_ <= 0) {
+        DWORD x{}, y{};
+        engine_->GetVideoAspectRatio(&x, &y);
+        if (!x || !y) engine_->GetNativeVideoSize(&x, &y);
+        lastVideoAspect_ = (x && y) ? static_cast<double>(x) / y : 1.0;
+        cropValid_ = false; // 换了视频，裁剪要重算
+    }
+    if (!cropValid_) {
+        crop_ = CenterCrop(lastVideoAspect_, static_cast<double>(width_) / height_);
+        cropValid_ = true;
+        // 只在这一刻打一行：裁剪真的重算了才记，不刷屏。用来证明 CenterCrop
+        // 确实被执行（INVARIANTS C1 是"它永远不会被调用"的 bug）。
+        wchar_t probe[160]{};
+        swprintf_s(probe, L"CROP video=%.3f screen=%.3f -> %.3f %.3f %.3f %.3f", lastVideoAspect_,
+                   static_cast<double>(width_) / height_, crop_.left, crop_.top, crop_.right, crop_.bottom);
+        diag::Mark(L"INFO", probe);
+    }
+    const MFVideoNormalizedRect source{crop_.left, crop_.top, crop_.right, crop_.bottom};
+    const MFARGB border{0, 0, 0, 255};
+    const auto transferStart = std::chrono::steady_clock::now();
+    hr = engine_->TransferVideoFrame(backBuffer_.Get(), &source, &dest, &border);
+    prof_.transferUs += static_cast<uint64_t>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - transferStart).count());
+    prof_.transfers.fetch_add(1, std::memory_order_relaxed);
     if (FAILED(hr)) return hr;
     if (!firstPosted_) {
         firstPosted_ = true;
         PostMessageW(receiver_, WM_FIRST_FRAME, 0, generation_);
     }
+    const auto presentStart = std::chrono::steady_clock::now();
     hr = swapChain_->Present(0, 0);
+    prof_.presentUs += static_cast<uint64_t>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - presentStart).count());
+    if (hr == DXGI_STATUS_OCCLUDED) prof_.occluded.fetch_add(1, std::memory_order_relaxed);
     if (SUCCEEDED(hr) && hr != DXGI_STATUS_OCCLUDED) {
         ++frames_;
     }
     return hr;
+}
+Player::ProfileSnapshot Player::SnapshotProfile() const {
+    // 逐个 atomic 读取：渲染线程可能还在写（TestTick 在 join 之前就要数字），
+    // 所以不能用整体拷贝，那样是数据竞争。
+    ProfileSnapshot s;
+    s.tickUs = static_cast<double>(prof_.tickUs.load(std::memory_order_relaxed));
+    s.transferUs = static_cast<double>(prof_.transferUs.load(std::memory_order_relaxed));
+    s.presentUs = static_cast<double>(prof_.presentUs.load(std::memory_order_relaxed));
+    s.vblankUs = static_cast<double>(prof_.vblankUs.load(std::memory_order_relaxed));
+    s.noFrame = prof_.noFrame.load(std::memory_order_relaxed);
+    s.ticks = prof_.ticks.load(std::memory_order_relaxed);
+    s.skipped = prof_.skipped.load(std::memory_order_relaxed);
+    s.transfers = prof_.transfers.load(std::memory_order_relaxed);
+    s.occluded = prof_.occluded.load(std::memory_order_relaxed);
+    return s;
 }
 void Player::RenderLoop() {
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -196,6 +251,12 @@ void Player::RenderLoop() {
     // 所以整段包起来，异常降级成一次渲染错误上报。
     try {
         std::unique_lock lock(mutex_);
+        // 渲染节奏：vblank 决定"最早什么时候能上屏"，视频帧率决定"什么时候才有新帧"。
+        // 原先每来一次 vblank 就 tick 一次 Media Engine，但 30fps 的视频在 144Hz 屏幕上
+        // 有 82% 的 tick 都白跑（实测 ticks=2757 / frames=499，tick 占 CPU 的 54%）。
+        // 这里按实测的帧间隔做自适应节流：还没到下一帧可能就绪的时间，就不去问引擎。
+        auto lastFrame = std::chrono::steady_clock::time_point{};
+        std::chrono::microseconds frameInterval{0};
         while (!stopping_) {
             // 暂停时线程睡在条件变量上，不检查视频、不绘制、不轮询屏幕。
             wake_.wait(lock, [this] { return stopping_ || playing_; });
@@ -204,13 +265,49 @@ void Player::RenderLoop() {
             lock.unlock();
             const auto before = std::chrono::steady_clock::now();
             const HRESULT vblank = output ? output->WaitForVBlank() : E_FAIL;
+            // prof_ 只有渲染线程写、只有 join 之后的 UI 线程读，不需要额外加锁。
+            prof_.vblankUs += static_cast<uint64_t>(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - before).count());
+            prof_.ticks.fetch_add(1, std::memory_order_relaxed);
             lock.lock();
             if (stopping_) break;
             // 驱动/显示器变化时，WaitForVBlank 可能立即返回；防止形成忙循环。
             if (FAILED(vblank) || std::chrono::steady_clock::now() - before < std::chrono::milliseconds(1))
                 wake_.wait_for(lock, std::chrono::milliseconds(16), [this] { return stopping_ || !playing_; });
-            if (stopping_ || !playing_) continue;
+            if (stopping_ || !playing_) {
+                // 暂停会持续任意长的时间。恢复后如果还拿暂停前的 lastFrame 算"距上一帧多久"，
+                // 差值会是一个巨大的数，节流永远不生效（实测 skipped=0，tick 又变回每帧一次）。
+                // 所以一旦离开播放状态，就把节流状态清掉，恢复后重新学习帧间隔。
+                lastFrame = std::chrono::steady_clock::time_point{};
+                frameInterval = std::chrono::microseconds{0};
+                continue;
+            }
+            // 自适应节流：已知帧间隔时，距上一帧还不到 80% 就不去问引擎。
+            // 80% 是留的余量——问早一次没有代价（S_FALSE），问晚一次就丢一帧。
+            const auto now = std::chrono::steady_clock::now();
+            if (frameInterval.count() > 0 && now - lastFrame < frameInterval * 8 / 10) {
+                prof_.skipped.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            const uint64_t beforeFrames = frames_.load(std::memory_order_relaxed);
             HRESULT hr = RenderFrame();
+            const auto after = std::chrono::steady_clock::now();
+            if (frames_.load(std::memory_order_relaxed) != beforeFrames) {
+                if (frameInterval.count() > 0) {
+                    // 指数滑动平均，抗抖动；夹在 1ms~200ms 之间防止被异常值带偏。
+                    const auto observed =
+                        std::chrono::duration_cast<std::chrono::microseconds>(after - lastFrame);
+                    const auto blended = (frameInterval * 7 + observed * 3) / 10;
+                    frameInterval = std::clamp(blended, std::chrono::microseconds(1000),
+                                               std::chrono::microseconds(200000));
+                } else if (lastFrame.time_since_epoch().count() != 0) {
+                    // 第一次测到间隔：直接采纳，不做平滑（还没有历史值可平滑）。
+                    const auto observed =
+                        std::chrono::duration_cast<std::chrono::microseconds>(after - lastFrame);
+                    frameInterval = std::clamp(observed, std::chrono::microseconds(1000),
+                                               std::chrono::microseconds(200000));
+                }
+                lastFrame = after;
+            }
             if (FAILED(hr)) {
                 playing_ = false;
                 if (engine_) engine_->Pause();
@@ -219,7 +316,7 @@ void Player::RenderLoop() {
         }
         lock.unlock();
     } catch (const std::exception& e) {
-        diag::Mark(L"ERROR", L"渲染线程异常: " + diag::FromUtf8(e.what()));
+        diag::Mark(L"ERROR", L"渲染线程异常: " + text::FromUtf8(e.what()));
         PostMessageW(receiver_, WM_RENDER_ERROR, static_cast<WPARAM>(E_UNEXPECTED), generation_);
     } catch (...) {
         diag::Mark(L"ERROR", L"渲染线程未知异常");
@@ -227,8 +324,13 @@ void Player::RenderLoop() {
     }
     if (SUCCEEDED(com)) CoUninitialize();
 }
-void Player::Shutdown() {
-    {
+void Player::ReleaseBackBuffer() {
+    // ResizeBuffers 要求交换链的每个后缓冲引用都已释放，否则返回 DXGI_ERROR_INVALID_CALL，
+    // 表现为换尺寸后整段黑屏（画面停在旧尺寸那一帧）。
+    backBuffer_.Reset();
+}
+
+void Player::Shutdown() {    {
         std::lock_guard lock(mutex_);
         stopping_ = true;
         playing_ = false;
@@ -238,7 +340,7 @@ void Player::Shutdown() {
         try {
             renderThread_.join();
         } catch (const std::exception& e) {
-            diag::Mark(L"WARN", L"渲染线程收尾失败: " + diag::FromUtf8(e.what()));
+            diag::Mark(L"WARN", L"渲染线程收尾失败: " + text::FromUtf8(e.what()));
         }
     }
     try {
@@ -249,6 +351,7 @@ void Player::Shutdown() {
     engine_.Reset();
     notify_.Reset();
     manager_.Reset();
+    backBuffer_.Reset(); // 后缓冲持有交换链的引用，必须先放掉
     swapChain_.Reset();
     output_.Reset();
     if (context_) {
